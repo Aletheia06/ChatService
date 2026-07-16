@@ -369,6 +369,63 @@ bool userIdsAreFriends(sqlite3* db, int64_t userA, int64_t userB)
   return found;
 }
 
+bool roomExists(sqlite3* db, const std::string& room)
+{
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db,
+                        "SELECT 1 FROM rooms WHERE name = ?;",
+                        -1,
+                        &statement,
+                        NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, room);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  sqlite3_finalize(statement);
+  return found;
+}
+
+bool activeUserExists(sqlite3* db, const std::string& username)
+{
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db,
+                        "SELECT 1 FROM users WHERE username = ? "
+                        "AND status = 'active';",
+                        -1,
+                        &statement,
+                        NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, username);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  sqlite3_finalize(statement);
+  return found;
+}
+
+bool roomMembershipExists(sqlite3* db,
+                          const std::string& room,
+                          const std::string& username)
+{
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT 1 FROM room_members member "
+      "JOIN rooms room ON room.id = member.room_id "
+      "JOIN users user ON user.id = member.user_id "
+      "WHERE room.name = ? AND user.username = ? "
+      "AND user.status = 'active';";
+  if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, room);
+  bindText(statement, 2, username);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  sqlite3_finalize(statement);
+  return found;
+}
+
 bool userIdsAreBlocked(sqlite3* db, int64_t userA, int64_t userB)
 {
   sqlite3_stmt* statement = NULL;
@@ -1603,6 +1660,185 @@ bool ChatStorage::blocksEitherDirection(const std::string& userA,
   return !found || userIdsAreBlocked(db_, userAId, userBId);
 }
 
+bool ChatStorage::createRoom(const std::string& room,
+                             const std::string& creatorUsername,
+                             int64_t timestamp,
+                             std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!activeUserExists(db_, creatorUsername))
+  {
+    setError(error, "room creator not found");
+    return false;
+  }
+
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "INSERT INTO rooms(name, created_by, created_at) "
+      "SELECT ?, id, ? FROM users WHERE username = ? "
+      "AND status = 'active';";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    setError(error, "failed to prepare room creation");
+    return false;
+  }
+  bindText(statement, 1, room);
+  sqlite3_bind_int64(statement, 2, timestamp);
+  bindText(statement, 3, creatorUsername);
+  const bool created = sqlite3_step(statement) == SQLITE_DONE;
+  const int status = sqlite3_extended_errcode(db_);
+  sqlite3_finalize(statement);
+  if (!created)
+  {
+    setError(error,
+             status == SQLITE_CONSTRAINT_UNIQUE
+                     || status == SQLITE_CONSTRAINT_PRIMARYKEY
+                 ? "room already exists"
+                 : "failed to create room");
+  }
+  return created;
+}
+
+bool ChatStorage::joinRoom(const std::string& room,
+                           const std::string& username,
+                           int64_t timestamp,
+                           std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!roomExists(db_, room))
+  {
+    setError(error, "room does not exist");
+    return false;
+  }
+  if (!activeUserExists(db_, username))
+  {
+    setError(error, "user does not exist");
+    return false;
+  }
+  if (roomMembershipExists(db_, room, username))
+  {
+    return true;
+  }
+
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "INSERT INTO room_members(room_id, user_id, joined_at) "
+      "SELECT room.id, user.id, ? FROM rooms room, users user "
+      "WHERE room.name = ? AND user.username = ? "
+      "AND user.status = 'active';";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    setError(error, "failed to prepare room membership");
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, timestamp);
+  bindText(statement, 2, room);
+  bindText(statement, 3, username);
+  const bool joined = sqlite3_step(statement) == SQLITE_DONE &&
+      sqlite3_changes(db_) == 1;
+  sqlite3_finalize(statement);
+  if (!joined)
+  {
+    setError(error, "failed to join room");
+  }
+  return joined;
+}
+
+bool ChatStorage::leaveRoom(const std::string& room,
+                            const std::string& username,
+                            std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!roomExists(db_, room))
+  {
+    setError(error, "room does not exist");
+    return false;
+  }
+  if (!roomMembershipExists(db_, room, username))
+  {
+    setError(error, "user is not in room");
+    return false;
+  }
+
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "DELETE FROM room_members WHERE room_id = "
+      "(SELECT id FROM rooms WHERE name = ?) AND user_id = "
+      "(SELECT id FROM users WHERE username = ?);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    setError(error, "failed to prepare leaving room");
+    return false;
+  }
+  bindText(statement, 1, room);
+  bindText(statement, 2, username);
+  const bool left = sqlite3_step(statement) == SQLITE_DONE &&
+      sqlite3_changes(db_) == 1;
+  sqlite3_finalize(statement);
+  if (!left)
+  {
+    setError(error, "failed to leave room");
+  }
+  return left;
+}
+
+bool ChatStorage::roomMembersForUser(const std::string& room,
+                                     const std::string& username,
+                                     std::vector<std::string>* members,
+                                     std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  members->clear();
+  if (!roomExists(db_, room))
+  {
+    setError(error, "room does not exist");
+    return false;
+  }
+  if (!roomMembershipExists(db_, room, username))
+  {
+    setError(error, "user is not in room");
+    return false;
+  }
+
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT user.username FROM room_members member "
+      "JOIN rooms room ON room.id = member.room_id "
+      "JOIN users user ON user.id = member.user_id "
+      "WHERE room.name = ? AND user.status = 'active' "
+      "ORDER BY user.username COLLATE NOCASE;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    setError(error, "failed to load room members");
+    return false;
+  }
+  bindText(statement, 1, room);
+  while (sqlite3_step(statement) == SQLITE_ROW)
+  {
+    members->push_back(columnText(statement, 0));
+  }
+  sqlite3_finalize(statement);
+  return true;
+}
+
+int64_t ChatStorage::activeRoomCount()
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT COUNT(*) FROM rooms room WHERE EXISTS ("
+      "SELECT 1 FROM room_members member WHERE member.room_id = room.id);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return 0;
+  }
+  const int64_t count = sqlite3_step(statement) == SQLITE_ROW
+      ? sqlite3_column_int64(statement, 0)
+      : 0;
+  sqlite3_finalize(statement);
+  return count;
+}
+
 bool ChatStorage::savePrivateMessage(const std::string& sender,
                                      const std::string& receiver,
                                      const std::string& content,
@@ -1759,6 +1995,10 @@ bool ChatStorage::saveRoomMessage(const std::string& roomId,
                                   int64_t* insertedId)
 {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!roomMembershipExists(db_, roomId, sender))
+  {
+    return false;
+  }
   sqlite3_stmt* statement = NULL;
   const char* sql =
       "INSERT INTO messages "
@@ -1797,6 +2037,18 @@ bool ChatStorage::saveRoomMessage(const std::string& roomId,
   if (!exec("BEGIN IMMEDIATE;"))
   {
     setError(error, "failed to begin message transaction");
+    return false;
+  }
+  if (!roomExists(db_, roomId))
+  {
+    exec("ROLLBACK;");
+    setError(error, "room does not exist");
+    return false;
+  }
+  if (!roomMembershipExists(db_, roomId, sender))
+  {
+    exec("ROLLBACK;");
+    setError(error, "user is not in room");
     return false;
   }
   const bool saved = saveLifecycleMessage(db_,

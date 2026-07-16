@@ -3,7 +3,6 @@
 
 #include "server/CallManager.h"
 #include "server/ChatSession.h"
-#include "server/RoomManager.h"
 #include "server/ServerMetrics.h"
 #include "server/ChatStorage.h"
 #include "server/UserManager.h"
@@ -126,7 +125,6 @@ class ChatServer
   muduo::net::EventLoop* loop_;
   muduo::net::TcpServer server_;
   UserManager userManager_;
-  RoomManager roomManager_;
   CallManager callManager_;
   ChatStorage storage_;
   AuthService authService_;

@@ -1,8 +1,7 @@
 # ChatService 项目架构
 
-本文只描述仓库中已经存在的实现。商业化备忘录中尚未完成的 TLS、Origin
-白名单、下载鉴权、消息幂等/已读、房间持久化、CI、回复、撤回和搜索等功能，
-均标记为“规划”，不能据此认为已经可用。
+本文只描述仓库中已经存在的实现。商业化备忘录中尚未完成的 CI 和搜索等功能均标记
+为“规划”，不能据此认为已经可用。
 
 ## 1. 运行拓扑
 
@@ -32,12 +31,11 @@ flowchart LR
 | `server/main.cc` | 参数解析、异步日志、EventLoop 和 ChatServer 启动 |
 | `server/ChatServer.*` | 网络回调、业务入口、响应/事件组装和跨模块协调 |
 | `server/ChatSession.*` | 每条 TCP 连接的认证状态与请求类型分发 |
-| `server/ChatStorage.*` | SQLite 连接、迁移、预处理语句和持久化查询 |
+| `server/ChatStorage.*` | SQLite 连接、迁移、预处理语句、房间成员权威状态和持久化查询 |
 | `server/security/` | PBKDF2 密码哈希、随机令牌和令牌摘要 |
 | `server/services/AuthService.*` | 注册、密码登录、令牌恢复和注销 |
 | `server/services/FriendService.*` | 好友领域操作的薄服务边界 |
 | `server/UserManager.*` | 在线用户名到多条连接的内存映射 |
-| `server/RoomManager.*` | 当前进程内的房间和成员；重启会丢失 |
 | `server/CallManager.*` | 一对一通话信令状态机 |
 | `server/ServerMetrics.*` | 连接数、消息数和延迟的进程内统计 |
 | `client/` | 命令行 TCP 客户端 |
@@ -141,16 +139,18 @@ sequenceDiagram
 显式发送 `message_delivered` / `message_read`，服务端按会话摘要记录设备回执并汇总给同一
 账号的各设备。私聊和房间文字可保存同会话 `reply_to_message_id`；仅发送者可在服务端
 时间两分钟内撤回，保留消息身份但清除可见正文/文件引用，并同步在线参与者。全文搜索仍
-属于阶段 9；房间成员权威来源仍属于阶段 7。
+属于阶段 9。
 
 ## 7. 房间与群聊
 
-- `RoomManager` 当前持有进程内房间/成员状态，并使用互斥锁保护。
-- 房间文字消息写入 SQLite `messages` 表。
-- `rooms` 和 `room_members` 表已经由迁移创建，但当前运行时房间操作尚未以它们
-  为权威来源。
-- 因而服务重启后房间成员会丢失；房间持久化属于后续阶段，当前不能宣称完成。
-- 已确认的未来权限模型是成员平等，不增加群主或管理员体系。
+- `rooms` 和 `room_members` 是创建、加入、离开、发消息、回执/撤回授权和读取历史的
+  权威来源；连接断开或服务重启不会删除成员关系。
+- 房间消息写入 SQLite `messages` 前，会在同一存储事务内再次检查发送者成员关系；
+  `ChatServer` 再从持久化成员快照寻找当前在线连接进行扇出。
+- 创建房间不会自动加入，保持既有 `create_room` 后显式 `join` 的协议流程；空房间记录
+  继续存在，之后仍可加入。
+- `created_by` 只记录创建来源，不授予额外权限。所有成员地位完全平等；没有群主、
+  管理员、审批、踢人或禁言功能。
 
 ## 8. 文件链路
 
@@ -184,20 +184,21 @@ TURN 中继当前明确延期，因此某些 NAT 环境仍可能无法建立媒�
 ## 10. 线程、所有权与资源
 
 - `main` 栈上创建 `EventLoop` 和 `ChatServer`；服务停止后按栈逆序销毁。
-- `ChatServer` 直接拥有各 Manager、Storage 和 Service；Service 只保存指向
+- `ChatServer` 直接拥有在线用户/通话 Manager、Storage 和 Service；Service 只保存指向
   `ChatStorage` 的非拥有指针，声明顺序保证 Storage 覆盖其使用期。
 - `TcpConnection` context 持有 `shared_ptr<ChatSession>`；`ChatSession` 持有
   `TcpConnectionPtr`，连接断开时 context 被清空，释放该环。
 - `ChatSession` 保存 `ChatServer*` 非拥有指针；服务器生命周期覆盖全部连接。
 - Muduo 一个 base loop 接受连接，配置四个 I/O worker；回调可并发进入共享业务对象。
-- `ChatSession`、`UserManager`、`RoomManager`、`CallManager` 各自保护状态。
+- `ChatSession`、`UserManager`、`CallManager` 各自保护进程内状态；房间状态不再保存在
+  独立内存 Manager 中。
 - `ChatStorage` 用一个 `std::mutex` 串行访问一个 SQLite 连接；设计简单但限制数据库
   并发吞吐，后续只有出现实测瓶颈时才考虑连接池。
 - Node 上传使用流式写入；文件流、TCP socket、HTTP server 由事件与 `finally`
   路径关闭，失败文件由 `removeUpload` 回收。
 
-锁没有跨模块嵌套持有：Manager/Storage 方法返回后，`ChatServer` 才调用其他模块或
-发送网络消息，降低死锁风险。
+房间与访问控制操作先持有 `ChatServer::accessControlMutex_`，再进入 `ChatStorage`
+内部互斥锁；存储层不会反向调用服务器，锁顺序固定。网络扇出仍在存储方法返回后执行。
 
 ## 11. 错误处理
 

@@ -48,7 +48,6 @@ add_executable(chat_server
   server/CallManager.cc
   server/ChatServer.cc
   server/ChatSession.cc
-  server/RoomManager.cc
   server/ServerMetrics.cc
   server/UserManager.cc
   server/main.cc

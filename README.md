@@ -110,13 +110,12 @@ planned authorized download flow is complete.
 
 - `server/ChatServer.*` integrates muduo `EventLoop` and `TcpServer`, configures the worker event-loop pool, owns connection lifecycle, and routes requests.
 - `server/ChatSession.*` stores per-connection state, including the logged-in username and current raw session token.
-- `server/ChatStorage.*` owns SQLite persistence, history queries, and JSON history export.
+- `server/ChatStorage.*` owns SQLite persistence, authoritative room membership, history queries, and JSON history export.
 - `server/CallManager.*` owns the mutex-protected one-to-one call state machine.
 - `server/services/AuthService.*` owns registration, login, token restore, and logout.
 - `server/services/FriendService.*` owns friend search/request/accept/remove operations.
 - `server/security/PasswordHasher.*` owns password hashing and token generation.
 - `server/UserManager.*` maintains the thread-safe online user map and supports one-lock connection snapshots for broadcasts.
-- `server/RoomManager.*` maintains thread-safe room membership and returns member-name snapshots.
 - `server/ServerMetrics.*` records online users, message rate, average latency, total connections, and dropped connections.
 - `client/` contains the muduo `TcpClient` wrapper and an interactive command-line client.
 - `qt-client/` contains the Qt 6 Widgets GUI client.
@@ -152,8 +151,6 @@ ChatService/
 |   |-- ChatSession.h
 |   |-- ChatStorage.cc
 |   |-- ChatStorage.h
-|   |-- RoomManager.cc
-|   |-- RoomManager.h
 |   |-- ServerMetrics.cc
 |   |-- ServerMetrics.h
 |   |-- UserManager.cc
@@ -419,12 +416,12 @@ The server calls `TcpServer::setThreadNum(kWorkerThreadCount)` with `kWorkerThre
 The main shared state is intentionally narrow:
 
 - User lookup is protected by one mutex inside `UserManager`.
-- Room membership is protected by one mutex inside `RoomManager`.
+- Room membership is persistent SQLite state protected by `ChatStorage`; room access-control transitions are serialized before taking member snapshots.
 - Per-connection `ChatSession` lookup uses muduo connection context instead of a global session map on the message hot path.
 - Broadcasts first take short snapshots, then release locks before sending.
 - Room broadcast serializes the JSON event once and reuses the same string for every recipient.
 
-This keeps lock hold time bounded by map/set lookup and snapshot creation. Network sends happen after locks are released, which avoids blocking user and room state behind slow clients.
+Network sends happen after the persistent member snapshot has been loaded and storage locks are released, which avoids holding room state behind slow clients.
 
 ## Metrics And Benchmark Output
 

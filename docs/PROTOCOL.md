@@ -93,6 +93,9 @@ removes only the caller's block and never recreates the old friendship.
 
 ## Messages And Files
 
+- `create_room`
+- `join`
+- `leave`
 - `private`
 - `room_msg` -> live `room`
 - `history_private` -> `history_private_result`
@@ -112,6 +115,15 @@ Retrying the same payload returns the original database ID and timestamp and
 does not fan out again; reusing the key for a different payload is rejected.
 Private and room text messages may also contain `reply_to_message_id`, but the
 target must exist in the same conversation.
+
+Rooms and memberships are authoritative SQLite state. `create_room` creates
+the durable room record but does not join the creator; clients retain the
+existing explicit `join` step. Disconnecting a client or restarting the server
+does not remove membership. Sending a room message, reading room history, and
+acknowledging or recalling a room message require current persisted membership.
+`created_by` is metadata only: every member has equal permission, and there are
+no owner, administrator, approval, kick, or mute operations. An empty room
+record remains available for a later `join`.
 
 Binary content is never sent over TCP or WebSocket. The browser uploads one
 file to `POST /api/upload`; the gateway validates the session, MIME type, size,

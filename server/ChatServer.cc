@@ -655,7 +655,6 @@ ChatServer::ChatServer(muduo::net::EventLoop* loop,
   : loop_(loop),
     server_(loop, listenAddr, kServerName),
     userManager_(),
-    roomManager_(),
     callManager_(),
     storage_(),
     authService_(&storage_),
@@ -1673,14 +1672,20 @@ void ChatServer::sendFileMessage(const ChatSessionPtr& session,
 void ChatServer::createRoom(const ChatSessionPtr& session,
                             const std::string& room)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
     return;
   }
+  if (!isValidName(room))
+  {
+    session->sendJson(makeErrorResponse("invalid room name"));
+    return;
+  }
 
   std::string error;
-  if (!roomManager_.createRoom(room, &error))
+  if (!storage_.createRoom(room, username, currentTimeSeconds(), &error))
   {
     session->sendJson(makeErrorResponse(error));
     return;
@@ -1691,14 +1696,23 @@ void ChatServer::createRoom(const ChatSessionPtr& session,
 void ChatServer::joinRoom(const ChatSessionPtr& session,
                           const std::string& room)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
     return;
   }
+  if (!isValidName(room))
+  {
+    session->sendJson(makeErrorResponse("invalid room name"));
+    return;
+  }
 
   std::string error;
-  if (!roomManager_.joinRoom(room, username, &error))
+  if (!storage_.joinRoom(room,
+                         username,
+                         currentTimeSeconds(),
+                         &error))
   {
     session->sendJson(makeErrorResponse(error));
     return;
@@ -1709,14 +1723,20 @@ void ChatServer::joinRoom(const ChatSessionPtr& session,
 void ChatServer::leaveRoom(const ChatSessionPtr& session,
                            const std::string& room)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
     return;
   }
+  if (!isValidName(room))
+  {
+    session->sendJson(makeErrorResponse("invalid room name"));
+    return;
+  }
 
   std::string error;
-  if (!roomManager_.leaveRoom(room, username, &error))
+  if (!storage_.leaveRoom(room, username, &error))
   {
     session->sendJson(makeErrorResponse(error));
     return;
@@ -1730,6 +1750,7 @@ void ChatServer::sendRoomMessage(const ChatSessionPtr& session,
                                  const std::string& clientMessageId,
                                  const std::string& replyToMessageIdText)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -1757,7 +1778,7 @@ void ChatServer::sendRoomMessage(const ChatSessionPtr& session,
 
   std::vector<std::string> members;
   std::string error;
-  if (!roomManager_.membersForMessage(room, username, &members, &error))
+  if (!storage_.roomMembersForUser(room, username, &members, &error))
   {
     session->sendJson(makeMessageError(error, clientMessageId));
     return;
@@ -1852,10 +1873,10 @@ void ChatServer::updateMessageReceipt(const ChatSessionPtr& session,
       return;
     }
   }
-  else if (!roomManager_.membersForMessage(existing.roomId,
-                                           username,
-                                           &roomMembers,
-                                           &error))
+  else if (!storage_.roomMembersForUser(existing.roomId,
+                                        username,
+                                        &roomMembers,
+                                        &error))
   {
     session->sendJson(makeErrorResponse("message receipt not allowed"));
     return;
@@ -1921,10 +1942,10 @@ void ChatServer::recallMessage(const ChatSessionPtr& session,
   std::vector<std::string> roomMembers;
   std::string error;
   if (existing.conversationType == "room" &&
-      !roomManager_.membersForMessage(existing.roomId,
-                                      username,
-                                      &roomMembers,
-                                      &error))
+      !storage_.roomMembersForUser(existing.roomId,
+                                   username,
+                                   &roomMembers,
+                                   &error))
   {
     session->sendJson(makeErrorResponse("message recall not allowed"));
     return;
@@ -2004,6 +2025,7 @@ void ChatServer::sendRoomHistory(const ChatSessionPtr& session,
                                  const std::string& limitText,
                                  const std::string& beforeText)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -2012,6 +2034,14 @@ void ChatServer::sendRoomHistory(const ChatSessionPtr& session,
   if (!isValidName(room))
   {
     session->sendJson(makeErrorResponse("invalid room name"));
+    return;
+  }
+
+  std::vector<std::string> members;
+  std::string error;
+  if (!storage_.roomMembersForUser(room, username, &members, &error))
+  {
+    session->sendJson(makeErrorResponse(error));
     return;
   }
 
@@ -2375,7 +2405,6 @@ void ChatServer::clearAuthenticatedSessionLocked(
                                callEvent.callId,
                                "peer_disconnected"));
     }
-    roomManager_.leaveAll(username);
     notifyFriendPresence(username, false);
   }
   session->clearAuthentication();
@@ -2494,7 +2523,7 @@ void ChatServer::printPerformanceStats()
 {
   const MetricsSnapshot snapshot =
       metrics_.snapshotAndReset(userManager_.onlineCount(),
-                                roomManager_.roomCount(),
+                                storage_.activeRoomCount(),
                                 kMetricsIntervalSeconds);
 
   std::ostringstream stream;

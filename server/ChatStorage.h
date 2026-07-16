@@ -166,6 +166,23 @@ class ChatStorage
   bool blocksEitherDirection(const std::string& userA,
                              const std::string& userB);
 
+  bool createRoom(const std::string& room,
+                  const std::string& creatorUsername,
+                  int64_t timestamp,
+                  std::string* error);
+  bool joinRoom(const std::string& room,
+                const std::string& username,
+                int64_t timestamp,
+                std::string* error);
+  bool leaveRoom(const std::string& room,
+                 const std::string& username,
+                 std::string* error);
+  bool roomMembersForUser(const std::string& room,
+                          const std::string& username,
+                          std::vector<std::string>* members,
+                          std::string* error);
+  int64_t activeRoomCount();
+
   bool savePrivateMessage(const std::string& sender,
                           const std::string& receiver,
                           const std::string& content,
