@@ -94,6 +94,12 @@ class ChatServer
                        const std::string& room,
                        const std::string& limitText,
                        const std::string& beforeText);
+  void searchHistory(const ChatSessionPtr& session,
+                     const std::string& conversationType,
+                     const std::string& conversationId,
+                     const std::string& query,
+                     const std::string& limitText,
+                     const std::string& beforeMessageIdText);
   void handleCallRequest(const ChatSessionPtr& session,
                          const JsonObject& request);
 

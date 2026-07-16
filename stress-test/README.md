@@ -7,10 +7,10 @@ The benchmark uses the exact server request fields:
 - Register: `{"type":"register","username":"...","display_name":"...","password":"..."}`
 - Login: `{"type":"login","username":"...","password":"..."}`
 - Friend setup: `send_friend_request` followed by `accept_friend_request`
-- Private message: `{"type":"private","target":"...","message":"..."}`
+- Private message: `{"type":"private","target":"...","message":"...","client_message_id":"..."}`
 - Create room: `{"type":"create_room","room":"..."}`
 - Join room: `{"type":"join","room":"..."}`
-- Room message: `{"type":"room_msg","room":"...","message":"..."}`
+- Room message: `{"type":"room_msg","room":"...","message":"...","client_message_id":"..."}`
 
 Every test message embeds a run id, message id, monotonic send timestamp, sender sequence, sender, and destination in the message body. The server relays that body unchanged, allowing the client to measure end-to-end latency, delivery loss, duplicates, incorrect routing, and per-sender ordering.
 

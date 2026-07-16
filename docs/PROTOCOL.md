@@ -100,6 +100,7 @@ removes only the caller's block and never recreates the old friendship.
 - `room_msg` -> live `room`
 - `history_private` -> `history_private_result`
 - `history_room` -> `history_room_result`
+- `search_history` -> `search_history_result`
 - `register_file` -> `file_metadata` (internal gateway request)
 - `authorize_file_download` -> `file_download_authorized` (internal gateway request)
 - `file_message`
@@ -124,6 +125,24 @@ acknowledging or recalling a room message require current persisted membership.
 `created_by` is metadata only: every member has equal permission, and there are
 no owner, administrator, approval, kick, or mute operations. An empty room
 record remains available for a later `join`.
+
+### Conversation history search
+
+`search_history` searches only one currently authorized conversation. It uses:
+
+- `conversation_type`: `private` or `room`;
+- `conversation_id`: the peer username for private chat, or the room name;
+- `query`: 1-200 non-whitespace bytes after trimming;
+- optional `limit`: default 20, maximum 100;
+- optional `before_message_id`: the previous page's
+  `next_before_message_id`.
+
+Private search requires the accepted friendship to still exist. Room search
+requires current persisted membership. Results include only unrecalled
+`message_type: "text"` rows from that exact conversation; filenames and file
+contents are not searched. `%`, `_`, and `\\` in the query are matched as
+literal characters rather than SQL wildcards. Results are newest first and the
+response includes `has_more`, `next_before_message_id`, and `messages`.
 
 Binary content is never sent over TCP or WebSocket. The browser uploads one
 file to `POST /api/upload`; the gateway validates the session, MIME type, size,
@@ -183,8 +202,9 @@ signatures with HTTP 403. A grant may remain usable until its short expiration
 even if access is revoked immediately afterward; clients obtain a new grant
 only after a fresh server authorization check.
 
-The checked-in Nginx template remains gated because the cloud target is
-`UNKNOWN / BLOCKED`; externally reachable routes are deployment-stage work.
+The checked-in Nginx template contains the reviewed upload, grant, and signed
+download proxy routes, but remains non-executable because the cloud target is
+`UNKNOWN / BLOCKED`.
 
 ## WebRTC Signaling
 

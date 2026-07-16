@@ -664,6 +664,9 @@ class VirtualUser:
         request: dict[str, Any] = {
             "type": "private" if kind == "private" else "room_msg",
             "message": body,
+            "client_message_id": (
+                f"stress-{self.benchmark.run_id}-{self.user_id}-{self.sequence}"
+            ),
             "sent_at_us": str(time.time_ns() // 1000),
         }
         if kind == "private":

@@ -11,7 +11,7 @@ The server and client speak a simple line-delimited JSON protocol: each TCP mess
 ## Local/Test Upgrade Status
 
 This upgrade is prepared and verified locally; it has **not** been deployed to
-the production domain.
+any confirmed cloud target.
 
 - Passwords use PBKDF2-HMAC-SHA256 through OpenSSL with a random 16-byte salt
   and 210,000 iterations.
@@ -101,16 +101,15 @@ port from the gateway, set Advanced Settings to `ws://127.0.0.1:9000/ws`.
 7. Upload an image and a normal file; verify preview/download.
 8. Reject oversized and disallowed-MIME uploads.
 9. Test video invite/accept/reject/end and WebRTC signaling.
-10. Build Qt and test registration, login, text, rooms, and history.
+10. Build Qt and test registration, login, text, rooms, history, and search.
 11. Test `/` and `/ws` through staging Nginx. Run the mandatory HTTP upload
     E2E directly against the loopback gateway on port 9000.
 12. Confirm a direct `register_file` request without the internal gateway
     credential is rejected.
 
-`GET /uploads/...` is still unauthenticated inside the gateway. The checked-in
-Nginx template intentionally does not expose upload/download routes in this
-phase; keep port 9000 private and do not deploy sensitive files until the
-planned authorized download flow is complete.
+`GET /uploads/...` requires a short-lived HMAC query generated only after a
+fresh session and conversation-authorization check. Keep gateway port 9000
+private so every public request still crosses the reviewed reverse-proxy edge.
 
 ## Architecture
 
@@ -232,6 +231,13 @@ Load private or room history:
 {"type":"history_room","room":"lobby","limit":50}
 ```
 
+Search text messages in the current authorized conversation:
+
+```json
+{"type":"search_history","conversation_type":"private","conversation_id":"alice","query":"release blocker","limit":20}
+{"type":"search_history","conversation_type":"room","conversation_id":"lobby","query":"deployment","before_message_id":"42"}
+```
+
 The command-line client adds a `sent_at_us` field to generated JSON requests. The server uses it for end-to-end latency. Raw JSON clients may also include that field.
 
 Server responses use JSON too:
@@ -243,6 +249,7 @@ Server responses use JSON too:
 {"type":"room","room":"lobby","from":"alice","message":"hello everyone","id":"14","created_at":"1710000002"}
 {"type":"history_private_result","peer":"alice","messages":[{"id":1,"sender":"alice","receiver":"bob","content":"hello","created_at":1710000000}]}
 {"type":"history_room_result","room":"lobby","messages":[{"id":2,"sender":"alice","room":"lobby","content":"hello everyone","created_at":1710000000}]}
+{"type":"search_history_result","conversation_type":"private","conversation_id":"alice","query":"hello","has_more":false,"next_before_message_id":1,"messages":[{"id":1,"sender":"alice","receiver":"bob","content":"hello","created_at":1710000000}]}
 ```
 
 ## Client Commands
@@ -261,6 +268,8 @@ LEAVE room_name
 ROOM_MSG room_name message
 HISTORY_PRIVATE peer [limit]
 HISTORY_ROOM room [limit]
+SEARCH_PRIVATE peer query
+SEARCH_ROOM room query
 ```
 
 You can also paste a raw JSON request that follows the protocol.
@@ -629,23 +638,11 @@ Type `/quit` or press Ctrl-D to exit the client. Disconnecting removes that
 connection from online/room state but intentionally keeps its database token
 valid for reconnect; explicit `LOGOUT` revokes the current token.
 
-## Existing Deployment Notes (Not Updated By This Local Phase)
+## Deployment Preparation (Target Unknown)
 
-The following paths describe the repository's deployment templates and prior
-deployment shape. Phase 1 did not inspect, restart, migrate, or update the live
-host, so they are not evidence of current production state.
-
-The production browser client is served from:
-
-```text
-Domain:   https://aletheia6.top
-Web root: /var/www/aletheia-chat
-Gateway:  127.0.0.1:9000
-Server:   127.0.0.1:8888 from the gateway
-```
-
-These historical values are invalid and must not be used. The current local
-transport shape is:
+No cloud host is currently authorized. Do not infer a hostname, account, path,
+service name, or secret from repository history or old records. The local
+deployment shape is:
 
 ```text
 Browser -> HTTPS / WSS -> Nginx -> 127.0.0.1:9000 -> 127.0.0.1:8888
@@ -655,42 +652,12 @@ CLI     -> loopback-only plaintext test ---------------> 127.0.0.1:8888
 
 Deployment templates are stored under `deploy/`:
 
-- `deploy/aletheia-chat.nginx` is the Nginx HTTPS server block and HTTP redirect.
-- `deploy/chat-server.service` keeps the existing C++ server running through systemd.
-- `deploy/ecosystem.config.cjs` keeps the WebSocket gateway running through PM2.
+- `deploy/chat-server.service` is a systemd token template.
+- `deploy/ecosystem.config.cjs` fails closed unless target paths, exact origins,
+  TLS certificate paths, and the shared secret are supplied outside Git.
+- `deploy/chatservice.nginx.template` contains tokenized HTTPS, WebSocket,
+  authenticated upload/grant, and signed-download routes.
+- `deploy/TARGET_STATUS.md` is the mandatory authorization gate.
 
-Manage the C++ server:
-
-```sh
-systemctl status chat-server
-systemctl restart chat-server
-journalctl -u chat-server -n 100 --no-pager
-```
-
-Manage the WebSocket gateway:
-
-```sh
-pm2 status
-pm2 restart chat-ws-gateway
-pm2 logs chat-ws-gateway --lines 100
-pm2 save
-```
-
-Validate and reload Nginx:
-
-```sh
-nginx -t
-systemctl reload nginx
-```
-
-Test the deployment:
-
-```sh
-curl -I https://aletheia6.top/
-curl -I https://www.aletheia6.top/
-systemctl is-active chat-server nginx
-pm2 status
-ss -ltnp | grep -E ':(80|443|8888|9000)\b'
-```
-
-HTTPS is managed by Certbot's Nginx integration. Certificates cover both `aletheia6.top` and `www.aletheia6.top`, HTTP redirects to HTTPS, and the unchanged frontend automatically switches from `ws://.../ws` to `wss://.../ws`.
+See `deploy/README.md` for local template validation and the backup-first staged
+sequence. None of those files authorizes SSH, deployment, or service changes.

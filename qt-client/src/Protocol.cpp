@@ -156,6 +156,24 @@ QByteArray buildRoomHistoryRequest(const QString& room, int limit)
   return buildLine(object);
 }
 
+QByteArray buildHistorySearchRequest(const QString& conversationType,
+                                     const QString& conversationId,
+                                     const QString& query,
+                                     int limit,
+                                     qint64 beforeMessageId)
+{
+  QJsonObject object = baseObject("search_history");
+  object.insert("conversation_type", conversationType);
+  object.insert("conversation_id", conversationId);
+  object.insert("query", query);
+  object.insert("limit", limit);
+  if (beforeMessageId > 0)
+  {
+    object.insert("before_message_id", QString::number(beforeMessageId));
+  }
+  return buildLine(object);
+}
+
 QJsonObject parseJsonLine(const QByteArray& line, QString* errorMessage)
 {
   QJsonParseError error;

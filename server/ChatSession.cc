@@ -205,6 +205,15 @@ void ChatSession::handleRequest(const JsonObject& request)
                              fieldOrEmpty(request, "limit"),
                              before);
   }
+  else if (type == "search_history")
+  {
+    server_->searchHistory(shared_from_this(),
+                           fieldOrEmpty(request, "conversation_type"),
+                           fieldOrEmpty(request, "conversation_id"),
+                           fieldOrEmpty(request, "query"),
+                           fieldOrEmpty(request, "limit"),
+                           fieldOrEmpty(request, "before_message_id"));
+  }
   else if (type == "call_invite" ||
            type == "call_accept" ||
            type == "call_reject" ||

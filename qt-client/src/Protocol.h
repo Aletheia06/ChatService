@@ -31,6 +31,11 @@ QByteArray buildMessageReceipt(qint64 messageId, bool read);
 QByteArray buildRecallMessage(qint64 messageId);
 QByteArray buildPrivateHistoryRequest(const QString& peer, int limit);
 QByteArray buildRoomHistoryRequest(const QString& room, int limit);
+QByteArray buildHistorySearchRequest(const QString& conversationType,
+                                     const QString& conversationId,
+                                     const QString& query,
+                                     int limit,
+                                     qint64 beforeMessageId = 0);
 
 QJsonObject parseJsonLine(const QByteArray& line, QString* errorMessage = nullptr);
 QString stringValue(const QJsonObject& object, const QString& key);

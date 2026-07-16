@@ -1,96 +1,62 @@
-# Staged Deployment Procedure
+# Deployment Preparation
 
-> **DEPLOYMENT BLOCKED — CURRENT CLOUD TARGET UNKNOWN**
+> **BLOCKED — TARGET UNKNOWN**
 >
-> This document and every file in this directory may contain historical deployment
-> examples. Historical IP addresses, accounts, paths, configuration values, keys,
-> and deployment records are invalid and must not be reused. Do not connect, copy
-> files, migrate data, restart services, or deploy until the user supplies the
-> current target and explicitly confirms it immediately before the operation.
-> See `TARGET_STATUS.md` for the required confirmation gate.
+> No command in this directory authorizes a remote connection or deployment.
+> Complete the confirmation gate in `TARGET_STATUS.md` first. Never infer target
+> values from Git history, prior conversations, local history, or old logs.
 
-These steps are for local/staging validation only. Phase 1 explicitly forbids
-production deployment; stop after the staging checks below.
+## Prepared components
 
-1. Create a staging copy of the current SQLite database and upload directory.
-2. Run an online database backup and a separate upload-directory snapshot:
+- `chat-server.service` is a non-executable systemd template. Every `@TOKEN@`
+  must be replaced from the newly confirmed target inventory.
+- `ecosystem.config.cjs` manages the loopback WebSocket/HTTP gateway and the
+  native TCP TLS entry. It fails closed when paths, origins, certificates, or
+  the shared internal secret are missing.
+- `chatservice.nginx.template` serves the web client and proxies `/ws`, the
+  authenticated upload endpoint, download-grant endpoint, and signed download
+  endpoint to the loopback gateway.
 
-   ```sh
-   sudo install -d -o root -g root -m 0750 /var/backups/aletheia-chat
-   stamp="$(date +%Y%m%d-%H%M%S)"
-   db_backup="/var/backups/aletheia-chat/chat-$stamp.sqlite3"
-   upload_backup="/var/backups/aletheia-chat/uploads-$stamp.tar"
-   sudo sqlite3 /var/lib/aletheia-chat/chat_history.sqlite3 \
-     ".backup '$db_backup'"
-   test "$(sudo sqlite3 "$db_backup" 'PRAGMA integrity_check;')" = ok
-   sudo tar -C /var/lib/aletheia-chat -cpf \
-     "$upload_backup" uploads
-   ```
+The Muduo server remains loopback-only plaintext. Browser traffic reaches it
+through the loopback gateway; Qt reaches it through the TLS entry. The native
+CLI remains a loopback test client and must not be exposed publicly.
 
-   The SQLite `.backup` file is the canonical database restore input. A raw DB
-   copy plus WAL/SHM files is diagnostic evidence only, not a guaranteed
-   point-in-time restore set. The upload snapshot is separate because SQLite
-   and the filesystem do not share a transaction.
+## Local template validation
 
-3. Install build/runtime dependencies including `libssl-dev` and
-   `libsqlite3-dev`.
-4. Build the C++ server, but start it first against the staging database. Its
-   first startup applies the idempotent migration transaction.
-5. Create the service account and writable storage:
+These checks inspect local files only and do not contact a server:
 
-   ```sh
-   sudo useradd --system --home /var/lib/aletheia-chat --shell /usr/sbin/nologin aletheia-chat
-   sudo install -d -o aletheia-chat -g aletheia-chat -m 0750 \
-     /var/lib/aletheia-chat /var/lib/aletheia-chat/uploads
-   ```
+```sh
+node --test tests/deployment_readiness_test.js
+node --check deploy/ecosystem.config.cjs
+node --check tools/tls-proxy.js
+cd ws-gateway && npm ci && npm run check && npm test
+```
 
-6. Generate one internal upload credential and store it outside the repository.
-   The C++ service reads it from its systemd environment file. The PM2 command
-   in step 9 explicitly exports the same file and uses `--update-env`:
+Render each `@TOKEN@` into a separate, untracked staging file. Reject rendering
+if any token remains. Load PM2 values from a non-committed environment file and
+run `nginx -t` only on the newly confirmed target during the read-only/config
+preflight stage.
 
-   ```sh
-   sudo install -d -o root -g root -m 0750 /etc/aletheia-chat
-   secret="$(openssl rand -hex 32)"
-   printf 'CHATSERVICE_INTERNAL_SECRET=%s\n' "$secret" | \
-     sudo tee /etc/aletheia-chat/chat-server.env >/dev/null
-   sudo chown root:aletheia-chat /etc/aletheia-chat/chat-server.env
-   sudo chmod 0640 /etc/aletheia-chat/chat-server.env
-   ```
+## Authorized deployment sequence
 
-   Never print this value into logs or commit it. Missing or shorter-than-32
-   values make the production PM2 configuration refuse to load; the generic
-   local gateway still makes `POST /api/upload` fail closed with HTTP 503.
-7. Install gateway dependencies with `npm ci`, then run `npm run check` and
-   `npm test`.
-8. Install the staged systemd and PM2 templates. The checked-in Nginx template
-   intentionally excludes upload/download routes; do not add them in phase 1.
-9. Start/reload the staging services with the shared environment. The
-   `test` command and `ecosystem.config.cjs` both reject a missing secret:
+Only after the target gate is satisfied:
 
-   ```sh
-   sudo systemctl restart chat-server.service
-   sudo -u aletheia-chat sh -c '
-     set -a
-     . /etc/aletheia-chat/chat-server.env
-     set +a
-     test "${#CHATSERVICE_INTERNAL_SECRET}" -ge 32
-     pm2 startOrReload /opt/aletheia-chat/deploy/ecosystem.config.cjs --update-env
-   '
-   ```
+1. Record a redacted target inventory: environment, host, account/port, service
+   identity, install/state/web/backup paths, database path, public origins,
+   certificate paths, and intended operation.
+2. Run read-only host, process, listener, filesystem, database-version, and
+   configuration preflight checks.
+3. Create and verify a fresh SQLite online backup plus a separate upload-tree
+   snapshot before migration or replacement. Preserve the previous binaries and
+   rendered configuration for rollback.
+4. Build and test in staging, render the templates, and validate systemd, PM2,
+   Nginx, certificate permissions, exact Origin policy, and loopback-only
+   backend bindings.
+5. Change one layer at a time, run the focused smoke checks, then verify login,
+   private/room messaging, upload, signed download, search, TLS failure paths,
+   restart persistence, logs, and rollback readiness.
 
-10. Run `nginx -t`, reload Nginx, and verify `/ws` on staging. Verify upload
-    functionality only against the loopback gateway (for example
-    `http://127.0.0.1:9000/api/upload`) with the mandatory HTTP E2E test.
-    The gateway's `/uploads/` endpoint is publicly readable to processes that
-    can reach it, so use non-sensitive test files and keep port 9000 private.
-11. Complete the manual checklist in the root README, then stop. Do not add
-   externally reachable `/api/upload` or `/uploads/` locations until authorized
-   download is implemented in its later phase and a new production review is
-   approved.
-
-Rollback means restoring the previous binaries/configuration and the
-pre-migration database backup; if files changed, restore the matching upload
-snapshot as a separate operation. Do not attempt to drop migration tables from
-a live database. The server refuses to start if either `PRAGMA user_version`
-or `schema_migrations` reports a version newer than the code supports; do not
-downgrade that marker to force startup.
+Rollback restores the previous binaries and rendered configuration, then the
+verified SQLite backup and matching upload snapshot when data restoration is
+required. Never force a downgrade by editing `PRAGMA user_version` or migration
+records.

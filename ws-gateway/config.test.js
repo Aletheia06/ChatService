@@ -23,7 +23,13 @@ function loadDeploymentConfig(secret, allowedOrigins) {
       env: {
         ...process.env,
         CHATSERVICE_INTERNAL_SECRET: secret,
-        WS_ALLOWED_ORIGINS: allowedOrigins
+        WS_ALLOWED_ORIGINS: allowedOrigins,
+        CHATSERVICE_INSTALL_DIR: '/srv/chatservice-test',
+        CHATSERVICE_STATE_DIR: '/srv/chatservice-state-test',
+        TLS_CERT_FILE: '/run/secrets/chatservice-test.crt',
+        TLS_KEY_FILE: '/run/secrets/chatservice-test.key',
+        TLS_LISTEN_HOST: '127.0.0.1',
+        TLS_LISTEN_PORT: '9443'
       }
     }
   );

@@ -31,6 +31,9 @@ namespace
 
 const int kDefaultHistoryLimit = 50;
 const int kMaxHistoryLimit = 500;
+const int kDefaultSearchLimit = 20;
+const int kMaxSearchLimit = 100;
+const std::size_t kMaxSearchQueryBytes = 200;
 
 ChatSessionPtr sessionFromConnection(
     const muduo::net::TcpConnectionPtr& connection)
@@ -279,6 +282,26 @@ int parseHistoryLimit(const std::string& value)
   return static_cast<int>(parsed);
 }
 
+int parseSearchLimit(const std::string& value)
+{
+  if (value.empty())
+  {
+    return kDefaultSearchLimit;
+  }
+
+  char* end = NULL;
+  const long parsed = strtol(value.c_str(), &end, 10);
+  if (end == value.c_str() || *end != '\0' || parsed <= 0)
+  {
+    return kDefaultSearchLimit;
+  }
+  if (parsed > kMaxSearchLimit)
+  {
+    return kMaxSearchLimit;
+  }
+  return static_cast<int>(parsed);
+}
+
 int64_t parseBeforeTimestamp(const std::string& value)
 {
   if (value.empty())
@@ -460,6 +483,51 @@ std::string buildRoomHistoryResponse(const std::string& room,
       stream << ",";
     }
     appendRoomMessageJson(&stream, messages[i]);
+  }
+  stream << "]}\n";
+  return stream.str();
+}
+
+std::string buildHistorySearchResponse(
+    const std::string& conversationType,
+    const std::string& conversationId,
+    const std::string& query,
+    const std::vector<Message>& messages,
+    bool hasMore)
+{
+  std::ostringstream stream;
+  stream << "{";
+  bool first = true;
+  appendJsonStringField(&stream, "type", "search_history_result", &first);
+  appendJsonStringField(&stream,
+                        "conversation_type",
+                        conversationType,
+                        &first);
+  appendJsonStringField(&stream,
+                        "conversation_id",
+                        conversationId,
+                        &first);
+  appendJsonStringField(&stream, "query", query, &first);
+  appendJsonBoolField(&stream, "has_more", hasMore, &first);
+  appendJsonIntField(&stream,
+                     "next_before_message_id",
+                     messages.empty() ? 0 : messages.back().id,
+                     &first);
+  stream << ",\"messages\":[";
+  for (std::size_t i = 0; i < messages.size(); ++i)
+  {
+    if (i != 0)
+    {
+      stream << ",";
+    }
+    if (conversationType == "private")
+    {
+      appendPrivateMessageJson(&stream, messages[i]);
+    }
+    else
+    {
+      appendRoomMessageJson(&stream, messages[i]);
+    }
   }
   stream << "]}\n";
   return stream.str();
@@ -2050,6 +2118,91 @@ void ChatServer::sendRoomHistory(const ChatSessionPtr& session,
                                parseHistoryLimit(limitText),
                                parseBeforeTimestamp(beforeText));
   session->connection()->send(buildRoomHistoryResponse(room, messages));
+}
+
+void ChatServer::searchHistory(const ChatSessionPtr& session,
+                               const std::string& conversationType,
+                               const std::string& conversationId,
+                               const std::string& queryText,
+                               const std::string& limitText,
+                               const std::string& beforeMessageIdText)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+
+  const std::string query = trimCopy(queryText);
+  if (query.empty() || query.size() > kMaxSearchQueryBytes)
+  {
+    session->sendJson(makeErrorResponse(
+        "search query must contain 1 to 200 bytes"));
+    return;
+  }
+  if (conversationType != "private" && conversationType != "room")
+  {
+    session->sendJson(makeErrorResponse("invalid conversation type"));
+    return;
+  }
+  if (!isValidName(conversationId))
+  {
+    session->sendJson(makeErrorResponse("invalid conversation id"));
+    return;
+  }
+
+  const int64_t beforeMessageId = parsePositiveInt64(beforeMessageIdText);
+  if (!beforeMessageIdText.empty() && beforeMessageId <= 0)
+  {
+    session->sendJson(makeErrorResponse("invalid before_message_id"));
+    return;
+  }
+
+  std::string publicConversationId = conversationId;
+  std::string storageConversationId;
+  if (conversationType == "private")
+  {
+    User peer;
+    if (!storage_.findUserByUsername(conversationId, &peer) ||
+        !friendService_.areFriends(username, peer.username))
+    {
+      session->sendJson(makeErrorResponse(
+          "private search is limited to accepted friends"));
+      return;
+    }
+    publicConversationId = peer.username;
+    storageConversationId =
+        ChatStorage::privateConversationId(username, peer.username);
+  }
+  else
+  {
+    std::vector<std::string> members;
+    std::string error;
+    if (!storage_.roomMembersForUser(conversationId,
+                                     username,
+                                     &members,
+                                     &error))
+    {
+      session->sendJson(makeErrorResponse(error));
+      return;
+    }
+    storageConversationId = conversationId;
+  }
+
+  bool hasMore = false;
+  const std::vector<Message> messages = storage_.searchMessages(
+      conversationType,
+      storageConversationId,
+      query,
+      parseSearchLimit(limitText),
+      beforeMessageId,
+      &hasMore);
+  session->connection()->send(buildHistorySearchResponse(conversationType,
+                                                         publicConversationId,
+                                                         query,
+                                                         messages,
+                                                         hasMore));
 }
 
 void ChatServer::handleCallRequest(const ChatSessionPtr& session,

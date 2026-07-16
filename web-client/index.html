@@ -97,6 +97,12 @@
 
       <main class="chat-panel">
         <h1 id="chatTitle" class="chat-title">Select a user or room</h1>
+        <form id="historySearchForm" class="history-search-row">
+          <input id="historySearchInput" type="search" maxlength="200" placeholder="Search this conversation..." autocomplete="off" disabled>
+          <button id="historySearchButton" class="secondary-button" type="submit" disabled>Search</button>
+          <button id="historySearchMoreButton" class="secondary-button" type="button" hidden>More</button>
+        </form>
+        <section id="historySearchResults" class="history-search-results" aria-live="polite" hidden></section>
         <section id="messages" class="message-scroll" aria-live="polite"></section>
         <form id="messageForm" class="message-input-row">
           <input id="messageInput" type="text" placeholder="Type a message..." autocomplete="off" disabled>

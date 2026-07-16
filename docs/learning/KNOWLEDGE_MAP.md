@@ -56,11 +56,12 @@
 | 性能指标 | `ServerMetrics.*`, `server_metrics_test.cc` | 连接、消息和延迟日志 | 44 | 既有，阶段 8 补回归 | 是 |
 | 日志 | `main.cc`, Gateway log | 异步日志和连接事件 | 45 | 既有/阶段 1 | 是 |
 | CMake/CI | `CMakeLists.txt`, `tests/CMakeLists.txt`, `.github/workflows/ci.yml` | C++17、Qt、SQLite、OpenSSL、Muduo、网关 | 46 | 阶段 1 / 阶段 8 | 是 |
-| 部署 | `deploy/`, `config.test.js` | systemd、PM2 密钥门禁、Nginx 暴露边界 | 47 | 阶段 1 模板 | 是，先测试环境 |
-| TLS | 商业化备忘录 | 公网 TCP 加密 | 48 | 规划 | 是 |
-| Origin 校验 | 商业化备忘录 | WebSocket 握手安全 | 49 | 规划 | 是 |
-| 消息幂等/已读 | 商业化备忘录 | 可靠消息生命周期 | 50 | 规划 | 是 |
+| 部署 | `deploy/`, `deployment_readiness_test.js` | token 模板、目标门禁、备份/回滚顺序 | 47 | 阶段 1 / 阶段 9 | 是，先测试环境 |
+| TLS | `tools/tls-proxy.js`, Qt `ChatClient` | 公网原生 TCP 加密与证书校验 | 48 | 阶段 2 | 是 |
+| Origin 校验 | `origin-policy.js` | WebSocket 握手精确白名单 | 49 | 阶段 2 | 是 |
+| 消息幂等/已读 | `ChatStorage`, `ChatServer` | 可靠消息生命周期 | 50 | 阶段 6 | 是 |
 | 房间持久化 | `ChatStorage.*`, `rooms/room_members` | 重启恢复与成员权限 | 51 | 阶段 7 已实现 | 是 |
+| 会话内搜索 | `ChatStorage::searchMessages` | 参数绑定、字面 LIKE、授权与游标分页 | 52 | 阶段 9 | 是 |
 
 ## 学习状态规则
 

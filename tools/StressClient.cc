@@ -305,6 +305,8 @@ std::string makeRoomLine(const std::string& username,
   object["type"] = "room_msg";
   object["room"] = room;
   object["message"] = payload.str();
+  object["client_message_id"] =
+      "stress-" + username + "-" + std::to_string(sequence);
   object["sent_at_us"] = std::to_string(sentAt);
   return chatservice::makeJsonLine(object);
 }

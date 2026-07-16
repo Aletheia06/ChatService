@@ -369,6 +369,33 @@ bool buildRequestFromCommand(const std::string& line,
     return finishObject(object, jsonLine);
   }
 
+  if (command == "SEARCH_PRIVATE" || command == "SEARCH_ROOM")
+  {
+    std::string conversationId;
+    if (!readToken(trimmed, &pos, &conversationId))
+    {
+      *error = command == "SEARCH_PRIVATE"
+          ? "usage: SEARCH_PRIVATE peer query"
+          : "usage: SEARCH_ROOM room query";
+      return false;
+    }
+
+    const std::string query = restOfLine(trimmed, pos);
+    if (query.empty())
+    {
+      *error = command == "SEARCH_PRIVATE"
+          ? "usage: SEARCH_PRIVATE peer query"
+          : "usage: SEARCH_ROOM room query";
+      return false;
+    }
+    object["type"] = "search_history";
+    object["conversation_type"] =
+        command == "SEARCH_PRIVATE" ? "private" : "room";
+    object["conversation_id"] = conversationId;
+    object["query"] = query;
+    return finishObject(object, jsonLine);
+  }
+
   *error = "unknown command";
   return false;
 }

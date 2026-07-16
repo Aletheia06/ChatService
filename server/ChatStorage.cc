@@ -28,6 +28,21 @@ int sanitizeLimit(int limit)
   return std::min(limit, kMaxHistoryLimit);
 }
 
+std::string escapeLikePattern(const std::string& value)
+{
+  std::string escaped;
+  escaped.reserve(value.size());
+  for (std::size_t i = 0; i < value.size(); ++i)
+  {
+    if (value[i] == '\\' || value[i] == '%' || value[i] == '_')
+    {
+      escaped.push_back('\\');
+    }
+    escaped.push_back(value[i]);
+  }
+  return escaped;
+}
+
 std::string columnText(sqlite3_stmt* statement, int column)
 {
   const unsigned char* text = sqlite3_column_text(statement, column);
@@ -2272,6 +2287,62 @@ std::vector<Message> ChatStorage::loadRoomHistory(const std::string& roomId,
   }
   sqlite3_finalize(statement);
   std::reverse(messages.begin(), messages.end());
+  return messages;
+}
+
+std::vector<Message> ChatStorage::searchMessages(
+    const std::string& conversationType,
+    const std::string& conversationId,
+    const std::string& query,
+    int limit,
+    int64_t beforeMessageId,
+    bool* hasMore)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<Message> messages;
+  if (hasMore != NULL)
+  {
+    *hasMore = false;
+  }
+  if ((conversationType != "private" && conversationType != "room") ||
+      conversationId.empty() || query.empty())
+  {
+    return messages;
+  }
+
+  const int pageLimit = sanitizeLimit(limit);
+  const std::string sql =
+      std::string(kMessageSelect) +
+      "WHERE m.conversation_type = ? AND m.conversation_id = ? "
+      "AND m.message_type = 'text' AND m.recalled_at IS NULL "
+      "AND m.content LIKE ? ESCAPE '\\' COLLATE NOCASE "
+      "AND (? <= 0 OR m.id < ?) "
+      "ORDER BY m.id DESC LIMIT ?;";
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, NULL) != SQLITE_OK)
+  {
+    return messages;
+  }
+  bindText(statement, 1, conversationType);
+  bindText(statement, 2, conversationId);
+  bindText(statement, 3, "%" + escapeLikePattern(query) + "%");
+  sqlite3_bind_int64(statement, 4, beforeMessageId);
+  sqlite3_bind_int64(statement, 5, beforeMessageId);
+  sqlite3_bind_int(statement, 6, pageLimit + 1);
+  while (sqlite3_step(statement) == SQLITE_ROW)
+  {
+    messages.push_back(messageFromStatement(statement));
+  }
+  sqlite3_finalize(statement);
+
+  if (messages.size() > static_cast<std::size_t>(pageLimit))
+  {
+    messages.pop_back();
+    if (hasMore != NULL)
+    {
+      *hasMore = true;
+    }
+  }
   return messages;
 }
 

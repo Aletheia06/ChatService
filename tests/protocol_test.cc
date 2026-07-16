@@ -120,6 +120,28 @@ int main()
     return 1;
   }
 
+  if (!chatservice::buildRequestFromCommand(
+          "SEARCH_PRIVATE bob release blocker", &line, &error) ||
+      !parseLine(line, &object) ||
+      object["type"] != "search_history" ||
+      object["conversation_type"] != "private" ||
+      object["conversation_id"] != "bob" ||
+      object["query"] != "release blocker")
+  {
+    return 1;
+  }
+
+  if (!chatservice::buildRequestFromCommand(
+          "SEARCH_ROOM lobby deployment note", &line, &error) ||
+      !parseLine(line, &object) ||
+      object["type"] != "search_history" ||
+      object["conversation_type"] != "room" ||
+      object["conversation_id"] != "lobby" ||
+      object["query"] != "deployment note")
+  {
+    return 1;
+  }
+
   if (chatservice::buildRequestFromCommand("PRIVATE bob", &line, &error))
   {
     return 1;

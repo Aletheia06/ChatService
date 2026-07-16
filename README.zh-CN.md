@@ -353,6 +353,13 @@ private:alice:bob
 {"type":"history_room","room":"lobby","limit":50}
 ```
 
+在当前有权访问的会话中搜索文字消息：
+
+```json
+{"type":"search_history","conversation_type":"private","conversation_id":"bob","query":"发布阻塞","limit":20}
+{"type":"search_history","conversation_type":"room","conversation_id":"lobby","query":"部署","before_message_id":"42"}
+```
+
 历史响应示例：
 
 ```json
@@ -382,6 +389,8 @@ LEAVE lobby
 ROOM_MSG lobby hello everyone
 HISTORY_PRIVATE bob 50
 HISTORY_ROOM lobby 50
+SEARCH_PRIVATE bob 查询内容
+SEARCH_ROOM lobby 查询内容
 ```
 
 退出命令行客户端：

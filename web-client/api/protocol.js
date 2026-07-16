@@ -28,6 +28,7 @@ window.ChatProtocol = Object.freeze({
     ROOM: 'room',
     HISTORY_PRIVATE: 'history_private_result',
     HISTORY_ROOM: 'history_room_result',
+    HISTORY_SEARCH: 'search_history_result',
     MESSAGE_RECEIPT: 'message_receipt',
     MESSAGE_RECALLED: 'message_recalled',
     GATEWAY_ERROR: 'gateway_error',

@@ -43,6 +43,8 @@ class MainWindow : public QMainWindow
   void joinRoom();
   void leaveRoom();
   void sendCurrentMessage();
+  void searchCurrentHistory();
+  void loadMoreHistorySearch();
   void selectPrivateChat();
   void selectRoomChat();
   void selectRecentConversation();
@@ -73,6 +75,12 @@ class MainWindow : public QMainWindow
   void handleMessageRejected(const QString& clientMessageId);
   void handlePrivateHistory(const QString& peer, const QJsonArray& messages);
   void handleRoomHistory(const QString& room, const QJsonArray& messages);
+  void handleHistorySearch(const QString& conversationType,
+                           const QString& conversationId,
+                           const QString& query,
+                           const QJsonArray& messages,
+                           bool hasMore,
+                           qint64 nextBeforeMessageId);
   void handleDisconnected();
   void handleSessionRestored();
 
@@ -132,6 +140,7 @@ class MainWindow : public QMainWindow
   void clearRenderedMessages();
   void appendBubble(const ChatMessage& message);
   void scrollChatToBottom();
+  void resetHistorySearch();
   void requestHistoryIfNeeded(ConversationState* conversation);
   void updateConversationListItem(ConversationState* conversation);
   void updateConversationBadges(ConversationState* conversation);
@@ -153,6 +162,10 @@ class MainWindow : public QMainWindow
   QScrollArea* messageScrollArea_;
   QWidget* messageContainer_;
   QVBoxLayout* messageLayout_;
+  QLineEdit* historySearchEdit_;
+  QPushButton* historySearchButton_;
+  QPushButton* historySearchMoreButton_;
+  QListWidget* historySearchResults_;
   QLineEdit* messageEdit_;
   QPushButton* sendButton_;
   QPushButton* refreshUsersButton_;
@@ -170,6 +183,10 @@ class MainWindow : public QMainWindow
   qint64 replyToMessageId_ = 0;
   QString replySender_;
   QString replyPreview_;
+  QString historySearchQuery_;
+  qint64 historySearchNextBeforeMessageId_ = 0;
+  bool historySearchHasMore_ = false;
+  bool historySearchLoadingMore_ = false;
   qint64 localMessageSequence_;
 };
 

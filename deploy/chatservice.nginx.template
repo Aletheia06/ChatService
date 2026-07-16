@@ -1,0 +1,63 @@
+# NON-EXECUTABLE TEMPLATE. The cloud target is UNKNOWN / BLOCKED.
+# Replace every @TOKEN@ only after deploy/TARGET_STATUS.md is satisfied.
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name @CHAT_HOSTNAMES@;
+
+    root @WEB_ROOT@;
+    index index.html;
+
+    ssl_certificate @TLS_CERTIFICATE@;
+    ssl_certificate_key @TLS_CERTIFICATE_KEY@;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location /ws {
+        proxy_pass http://127.0.0.1:@GATEWAY_PORT@;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 75s;
+        proxy_send_timeout 75s;
+    }
+
+    location = /api/upload {
+        client_max_body_size @MAX_UPLOAD_BYTES@;
+        proxy_pass http://127.0.0.1:@GATEWAY_PORT@;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ^~ /api/files/ {
+        proxy_pass http://127.0.0.1:@GATEWAY_PORT@;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # The gateway validates the short-lived HMAC query before serving a file.
+    location ^~ /uploads/ {
+        proxy_pass http://127.0.0.1:@GATEWAY_PORT@;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name @CHAT_HOSTNAMES@;
+    return 301 https://$host$request_uri;
+}

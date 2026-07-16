@@ -58,3 +58,11 @@ target_link_libraries(chat_room_persistence_storage_test PRIVATE chat_storage)
 
 add_test(NAME chat_room_persistence_storage_test
   COMMAND chat_room_persistence_storage_test)
+
+add_executable(chat_history_search_storage_test
+  history_search_storage_test.cc
+)
+target_link_libraries(chat_history_search_storage_test PRIVATE chat_storage)
+
+add_test(NAME chat_history_search_storage_test
+  COMMAND chat_history_search_storage_test)

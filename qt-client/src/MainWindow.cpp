@@ -132,6 +132,10 @@ MainWindow::MainWindow(ChatClient* client, QWidget* parent)
     messageScrollArea_(nullptr),
     messageContainer_(nullptr),
     messageLayout_(nullptr),
+    historySearchEdit_(nullptr),
+    historySearchButton_(nullptr),
+    historySearchMoreButton_(nullptr),
+    historySearchResults_(nullptr),
     messageEdit_(nullptr),
     sendButton_(nullptr),
     refreshUsersButton_(nullptr),
@@ -156,6 +160,57 @@ void MainWindow::refreshUsers()
 {
   setActionStatus("Refreshing online users...");
   client_->requestUsers();
+}
+
+void MainWindow::searchCurrentHistory()
+{
+  if (currentType_ == ConversationType::None ||
+      currentConversationId_.isEmpty())
+  {
+    setActionStatus("Select a conversation before searching.");
+    return;
+  }
+
+  const QString query = historySearchEdit_->text().trimmed();
+  if (query.isEmpty())
+  {
+    resetHistorySearch();
+    setActionStatus("Enter a search query.");
+    return;
+  }
+
+  historySearchQuery_ = query;
+  historySearchNextBeforeMessageId_ = 0;
+  historySearchHasMore_ = false;
+  historySearchLoadingMore_ = false;
+  historySearchResults_->clear();
+  historySearchResults_->hide();
+  historySearchMoreButton_->hide();
+  client_->requestHistorySearch(
+      currentType_ == ConversationType::Private ? "private" : "room",
+      currentConversationId_,
+      historySearchQuery_,
+      20);
+  setActionStatus("Searching conversation history...");
+}
+
+void MainWindow::loadMoreHistorySearch()
+{
+  if (historySearchLoadingMore_ || !historySearchHasMore_ ||
+      historySearchNextBeforeMessageId_ <= 0 ||
+      historySearchQuery_.isEmpty())
+  {
+    return;
+  }
+  historySearchLoadingMore_ = true;
+  historySearchMoreButton_->setEnabled(false);
+  client_->requestHistorySearch(
+      currentType_ == ConversationType::Private ? "private" : "room",
+      currentConversationId_,
+      historySearchQuery_,
+      20,
+      historySearchNextBeforeMessageId_);
+  setActionStatus("Loading more search results...");
 }
 
 void MainWindow::createRoom()
@@ -612,12 +667,71 @@ void MainWindow::handleRoomHistory(const QString& room,
   mergeRoomHistory(room, messages);
 }
 
+void MainWindow::handleHistorySearch(const QString& conversationType,
+                                     const QString& conversationId,
+                                     const QString& query,
+                                     const QJsonArray& messages,
+                                     bool hasMore,
+                                     qint64 nextBeforeMessageId)
+{
+  const QString expectedType =
+      currentType_ == ConversationType::Private ? "private" : "room";
+  if (currentType_ == ConversationType::None ||
+      conversationType != expectedType ||
+      conversationId != currentConversationId_ ||
+      query != historySearchQuery_)
+  {
+    appendErrorMessage("Invalid history search response");
+    return;
+  }
+
+  if (!historySearchLoadingMore_)
+  {
+    historySearchResults_->clear();
+  }
+  int matchCount = historySearchResults_->count();
+  for (const QJsonValue& value : messages)
+  {
+    if (!value.isObject())
+    {
+      continue;
+    }
+    const QJsonObject object = value.toObject();
+    const QString sender = Protocol::stringValue(object, "sender");
+    const QString content = Protocol::stringValue(object, "content");
+    const qint64 createdAt = Protocol::int64Value(object, "created_at");
+    const QString time = QDateTime::fromSecsSinceEpoch(createdAt)
+                             .toString("MM-dd HH:mm");
+    historySearchResults_->addItem(
+        QString("%1 · %2 · %3").arg(sender, time, content));
+    ++matchCount;
+  }
+  if (historySearchResults_->count() == 0)
+  {
+    QListWidgetItem* empty = new QListWidgetItem(
+        "No matching text messages.", historySearchResults_);
+    empty->setFlags(empty->flags() & ~Qt::ItemIsEnabled);
+  }
+
+  historySearchLoadingMore_ = false;
+  historySearchHasMore_ = hasMore;
+  historySearchNextBeforeMessageId_ = nextBeforeMessageId;
+  historySearchResults_->show();
+  historySearchMoreButton_->setEnabled(true);
+  historySearchMoreButton_->setVisible(hasMore && nextBeforeMessageId > 0);
+  setActionStatus(
+      QString("Found %1 matching text message(s).")
+          .arg(matchCount));
+}
+
 void MainWindow::handleDisconnected()
 {
   setConnectionStatus("Disconnected", "disconnected");
   setActionStatus("Disconnected from server.");
   messageEdit_->setEnabled(false);
   sendButton_->setEnabled(false);
+  historySearchEdit_->setEnabled(false);
+  historySearchButton_->setEnabled(false);
   appendSystemMessage("Disconnected from server.");
 }
 
@@ -629,6 +743,8 @@ void MainWindow::handleSessionRestored()
       !currentConversationId_.isEmpty();
   messageEdit_->setEnabled(hasConversation);
   sendButton_->setEnabled(hasConversation);
+  historySearchEdit_->setEnabled(hasConversation);
+  historySearchButton_->setEnabled(hasConversation);
   client_->requestUsers();
 }
 
@@ -697,6 +813,27 @@ void MainWindow::buildUi()
   messageScrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   messageScrollArea_->setWidget(messageContainer_);
 
+  historySearchEdit_ = new QLineEdit(this);
+  historySearchEdit_->setPlaceholderText("Search this conversation...");
+  historySearchEdit_->setMaxLength(200);
+  historySearchEdit_->setEnabled(false);
+  historySearchButton_ = new QPushButton("Search", this);
+  historySearchButton_->setProperty("variant", "secondary");
+  historySearchButton_->setEnabled(false);
+  historySearchMoreButton_ = new QPushButton("More", this);
+  historySearchMoreButton_->setProperty("variant", "secondary");
+  historySearchMoreButton_->hide();
+  historySearchResults_ = new QListWidget(this);
+  historySearchResults_->setMaximumHeight(132);
+  historySearchResults_->hide();
+
+  QHBoxLayout* searchLayout = new QHBoxLayout;
+  searchLayout->setContentsMargins(0, 0, 0, 0);
+  searchLayout->setSpacing(8);
+  searchLayout->addWidget(historySearchEdit_, 1);
+  searchLayout->addWidget(historySearchButton_);
+  searchLayout->addWidget(historySearchMoreButton_);
+
   messageEdit_ = new QLineEdit(this);
   messageEdit_->setPlaceholderText("Type a message...");
   messageEdit_->setEnabled(false);
@@ -716,6 +853,8 @@ void MainWindow::buildUi()
   centerLayout->setContentsMargins(20, 20, 20, 20);
   centerLayout->setSpacing(12);
   centerLayout->addWidget(chatTitleLabel_);
+  centerLayout->addLayout(searchLayout);
+  centerLayout->addWidget(historySearchResults_);
   centerLayout->addWidget(messageScrollArea_, 1);
   centerLayout->addLayout(inputLayout);
   centerLayout->addWidget(actionStatusLabel_);
@@ -744,6 +883,18 @@ void MainWindow::connectSignals()
   connect(leaveRoomButton_, &QPushButton::clicked, this, &MainWindow::leaveRoom);
   connect(sendButton_, &QPushButton::clicked, this, &MainWindow::sendCurrentMessage);
   connect(messageEdit_, &QLineEdit::returnPressed, this, &MainWindow::sendCurrentMessage);
+  connect(historySearchButton_,
+          &QPushButton::clicked,
+          this,
+          &MainWindow::searchCurrentHistory);
+  connect(historySearchEdit_,
+          &QLineEdit::returnPressed,
+          this,
+          &MainWindow::searchCurrentHistory);
+  connect(historySearchMoreButton_,
+          &QPushButton::clicked,
+          this,
+          &MainWindow::loadMoreHistorySearch);
   connect(usersList_, &QListWidget::itemSelectionChanged, this, &MainWindow::selectPrivateChat);
   connect(roomsList_, &QListWidget::itemSelectionChanged, this, &MainWindow::selectRoomChat);
   connect(recentConversationsList_, &QListWidget::itemSelectionChanged, this, &MainWindow::selectRecentConversation);
@@ -772,6 +923,10 @@ void MainWindow::connectSignals()
           &MainWindow::handleMessageRejected);
   connect(client_, &ChatClient::privateHistoryReceived, this, &MainWindow::handlePrivateHistory);
   connect(client_, &ChatClient::roomHistoryReceived, this, &MainWindow::handleRoomHistory);
+  connect(client_,
+          &ChatClient::historySearchReceived,
+          this,
+          &MainWindow::handleHistorySearch);
   connect(client_, &ChatClient::disconnected, this, &MainWindow::handleDisconnected);
   connect(client_,
           &ChatClient::sessionRestored,
@@ -791,6 +946,9 @@ void MainWindow::selectConversation(ConversationType type, const QString& id)
     chatTitleLabel_->setText("Select a user or room");
     messageEdit_->setEnabled(false);
     sendButton_->setEnabled(false);
+    historySearchEdit_->setEnabled(false);
+    historySearchButton_->setEnabled(false);
+    resetHistorySearch();
     clearRenderedMessages();
     setActionStatus("Select a conversation.");
     return;
@@ -800,6 +958,7 @@ void MainWindow::selectConversation(ConversationType type, const QString& id)
   conversation.unreadCount = 0;
   currentType_ = type;
   currentConversationId_ = id;
+  resetHistorySearch();
   updateConversationListItem(&conversation);
   updateConversationBadges(&conversation);
 
@@ -838,6 +997,8 @@ void MainWindow::selectConversation(ConversationType type, const QString& id)
   chatTitleLabel_->setText(conversationTitle(type, id));
   messageEdit_->setEnabled(true);
   sendButton_->setEnabled(true);
+  historySearchEdit_->setEnabled(true);
+  historySearchButton_->setEnabled(true);
   requestHistoryIfNeeded(&conversation);
   for (const ChatMessage& message : conversation.messages)
   {
@@ -1294,6 +1455,19 @@ void MainWindow::scrollChatToBottom()
       scrollBar->setValue(scrollBar->maximum());
     });
   });
+}
+
+void MainWindow::resetHistorySearch()
+{
+  historySearchQuery_.clear();
+  historySearchNextBeforeMessageId_ = 0;
+  historySearchHasMore_ = false;
+  historySearchLoadingMore_ = false;
+  historySearchEdit_->clear();
+  historySearchResults_->clear();
+  historySearchResults_->hide();
+  historySearchMoreButton_->setEnabled(true);
+  historySearchMoreButton_->hide();
 }
 
 void MainWindow::requestHistoryIfNeeded(ConversationState* conversation)

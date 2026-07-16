@@ -56,6 +56,15 @@ const state = {
   pendingMessages: new Map(),
   pendingUploads: new Map(),
   replyTarget: null,
+  historySearch: {
+    conversationType: '',
+    conversationId: '',
+    query: '',
+    nextBeforeMessageId: 0,
+    hasMore: false,
+    loading: false,
+    results: []
+  },
   reconnectTimer: null,
   intentionalClose: false,
   pendingRoomAction: null,
@@ -108,6 +117,11 @@ const elements = {
   leaveRoomButton: document.getElementById('leaveRoomButton'),
   recentList: document.getElementById('recentList'),
   chatTitle: document.getElementById('chatTitle'),
+  historySearchForm: document.getElementById('historySearchForm'),
+  historySearchInput: document.getElementById('historySearchInput'),
+  historySearchButton: document.getElementById('historySearchButton'),
+  historySearchMoreButton: document.getElementById('historySearchMoreButton'),
+  historySearchResults: document.getElementById('historySearchResults'),
   messages: document.getElementById('messages'),
   messageForm: document.getElementById('messageForm'),
   messageInput: document.getElementById('messageInput'),
@@ -304,6 +318,9 @@ function setMainControls() {
   const canChat = state.loggedIn && state.current !== null;
   elements.messageInput.disabled = !canChat;
   elements.sendButton.disabled = !canChat;
+  elements.historySearchInput.disabled = !canChat;
+  elements.historySearchButton.disabled = !canChat || state.historySearch.loading;
+  elements.historySearchMoreButton.disabled = state.historySearch.loading;
   const canUpload = canChat && state.current.type === CONVERSATION.PRIVATE;
   elements.fileInput.disabled = !canUpload;
   elements.uploadButton.disabled = !canUpload;
@@ -315,6 +332,96 @@ function setMainControls() {
   elements.joinRoomButton.disabled = !state.loggedIn;
   elements.leaveRoomButton.disabled =
     !state.loggedIn || state.current === null || state.current.type !== CONVERSATION.ROOM;
+}
+
+function resetHistorySearch(clearInput = true) {
+  state.historySearch = {
+    conversationType: '',
+    conversationId: '',
+    query: '',
+    nextBeforeMessageId: 0,
+    hasMore: false,
+    loading: false,
+    results: []
+  };
+  if (clearInput) {
+    elements.historySearchInput.value = '';
+  }
+  elements.historySearchResults.innerHTML = '';
+  elements.historySearchResults.hidden = true;
+  elements.historySearchMoreButton.hidden = true;
+}
+
+function renderHistorySearchResults() {
+  elements.historySearchResults.innerHTML = '';
+  elements.historySearchResults.hidden = false;
+  if (state.historySearch.results.length === 0) {
+    elements.historySearchResults.textContent = 'No matching text messages.';
+  } else {
+    for (const message of state.historySearch.results) {
+      const item = document.createElement('div');
+      item.className = 'history-search-result';
+      item.textContent = `${message.sender || 'Unknown'} · ${formatTime(message.created_at)} · ${message.content || ''}`;
+      elements.historySearchResults.appendChild(item);
+    }
+  }
+  elements.historySearchMoreButton.hidden = !state.historySearch.hasMore;
+}
+
+function sendHistorySearch(beforeMessageId = 0) {
+  if (state.current === null || !state.historySearch.query ||
+      state.historySearch.loading) {
+    return;
+  }
+  const payload = {
+    conversation_type: state.current.type,
+    conversation_id: state.current.id,
+    query: state.historySearch.query,
+    limit: 20
+  };
+  if (beforeMessageId > 0) {
+    payload.before_message_id = beforeMessageId;
+  }
+  state.historySearch.loading = true;
+  setMainControls();
+  sendMessage('search_history', payload);
+  setActionStatus(beforeMessageId > 0
+    ? 'Loading more search results...'
+    : 'Searching conversation history...');
+}
+
+function searchCurrentHistory(event) {
+  event.preventDefault();
+  if (state.current === null) {
+    setActionStatus('Select a conversation before searching.');
+    return;
+  }
+  const query = elements.historySearchInput.value.trim();
+  if (!query) {
+    resetHistorySearch(false);
+    setActionStatus('Enter a search query.');
+    return;
+  }
+  state.historySearch = {
+    conversationType: state.current.type,
+    conversationId: state.current.id,
+    query,
+    nextBeforeMessageId: 0,
+    hasMore: false,
+    loading: false,
+    results: []
+  };
+  elements.historySearchResults.innerHTML = '';
+  elements.historySearchResults.hidden = true;
+  elements.historySearchMoreButton.hidden = true;
+  sendHistorySearch();
+}
+
+function loadMoreHistorySearch() {
+  if (!state.historySearch.loading && state.historySearch.hasMore &&
+      state.historySearch.nextBeforeMessageId > 0) {
+    sendHistorySearch(state.historySearch.nextBeforeMessageId);
+  }
 }
 
 function renderList(container, items, getText, type) {
@@ -1337,6 +1444,7 @@ function requestHistoryIfNeeded(conversation) {
 function selectConversation(type, id) {
   if (!id) {
     state.current = null;
+    resetHistorySearch();
     elements.chatTitle.textContent = 'Select a user or room';
     renderMessages();
     setActionStatus('Select a conversation.');
@@ -1345,6 +1453,7 @@ function selectConversation(type, id) {
 
   if (!isActiveConversation(type, id)) {
     state.replyTarget = null;
+    resetHistorySearch();
   }
   const conversation = getConversation(type, id);
   conversation.unreadCount = 0;
@@ -1607,6 +1716,10 @@ function handleServerMessage(message) {
     if (message.action === 'message_rejected') {
       handleMessageRejected(message);
     }
+    if (state.historySearch.loading) {
+      state.historySearch.loading = false;
+      setMainControls();
+    }
     state.pendingRoomAction = null;
     handleLoginOrMainError(text);
     return;
@@ -1703,6 +1816,11 @@ function handleServerMessage(message) {
 
   if (type === SERVER_TYPES.HISTORY_ROOM) {
     handleRoomHistory(message);
+    return;
+  }
+
+  if (type === SERVER_TYPES.HISTORY_SEARCH) {
+    handleHistorySearch(message);
     return;
   }
 
@@ -2009,6 +2127,36 @@ function handleRoomHistory(message) {
   setActionStatus(`Loaded ${added} room history message(s).`);
 }
 
+function handleHistorySearch(message) {
+  if (!Array.isArray(message.messages) ||
+      message.conversation_type !== state.historySearch.conversationType ||
+      message.conversation_id !== state.historySearch.conversationId ||
+      message.query !== state.historySearch.query) {
+    appendErrorMessage('Invalid history search response');
+    return;
+  }
+
+  const knownIds = new Set(
+    state.historySearch.results.map((item) => String(item.id || ''))
+  );
+  for (const item of message.messages) {
+    const id = String(item.id || '');
+    if (id && !knownIds.has(id)) {
+      state.historySearch.results.push(item);
+      knownIds.add(id);
+    }
+  }
+  state.historySearch.hasMore = isTrue(message.has_more);
+  state.historySearch.nextBeforeMessageId =
+    Number(message.next_before_message_id || 0);
+  state.historySearch.loading = false;
+  setMainControls();
+  renderHistorySearchResults();
+  setActionStatus(
+    `Found ${state.historySearch.results.length} matching text message(s).`
+  );
+}
+
 function sendCurrentMessage(event) {
   event.preventDefault();
 
@@ -2162,6 +2310,7 @@ function finishLogout(message = 'Logged out.') {
   state.pendingMessages.clear();
   state.pendingUploads.clear();
   state.replyTarget = null;
+  resetHistorySearch();
   if (state.reconnectTimer !== null) {
     window.clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
@@ -2306,6 +2455,8 @@ elements.createRoomButton.addEventListener('click', () => openRoomDialog('create
 elements.joinRoomButton.addEventListener('click', () => openRoomDialog('join'));
 elements.leaveRoomButton.addEventListener('click', leaveCurrentRoom);
 elements.messageForm.addEventListener('submit', sendCurrentMessage);
+elements.historySearchForm.addEventListener('submit', searchCurrentHistory);
+elements.historySearchMoreButton.addEventListener('click', loadMoreHistorySearch);
 elements.uploadButton.addEventListener('click', uploadCurrentFile);
 elements.roomDialogForm.addEventListener('submit', submitRoomDialog);
 elements.roomDialogCancel.addEventListener('click', closeRoomDialog);

@@ -47,6 +47,11 @@ class ChatClient : public QObject
   void recallMessage(qint64 messageId);
   void requestPrivateHistory(const QString& peer, int limit);
   void requestRoomHistory(const QString& room, int limit);
+  void requestHistorySearch(const QString& conversationType,
+                            const QString& conversationId,
+                            const QString& query,
+                            int limit,
+                            qint64 beforeMessageId = 0);
 
  signals:
   void connected();
@@ -83,6 +88,12 @@ class ChatClient : public QObject
   void messageRejected(const QString& clientMessageId);
   void privateHistoryReceived(const QString& peer, const QJsonArray& messages);
   void roomHistoryReceived(const QString& room, const QJsonArray& messages);
+  void historySearchReceived(const QString& conversationType,
+                             const QString& conversationId,
+                             const QString& query,
+                             const QJsonArray& messages,
+                             bool hasMore,
+                             qint64 nextBeforeMessageId);
 
  private slots:
   void onEncrypted();

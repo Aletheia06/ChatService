@@ -58,8 +58,8 @@ jobs:
       - name: Install gateway dependencies
         working-directory: ws-gateway
         run: npm ci
-      - name: Check CI scope policy
-        run: node --test tests/ci_workflow_test.js
+      - name: Check CI policy and local deployment templates
+        run: node --test tests/ci_workflow_test.js tests/deployment_readiness_test.js
       - name: Check gateway syntax
         working-directory: ws-gateway
         run: npm run check

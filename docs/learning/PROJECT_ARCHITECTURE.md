@@ -139,8 +139,9 @@ sequenceDiagram
 不同负载复用同一键会被拒绝。`persistence_status=stored` 只表示 SQLite 已保存；接收端
 显式发送 `message_delivered` / `message_read`，服务端按会话摘要记录设备回执并汇总给同一
 账号的各设备。私聊和房间文字可保存同会话 `reply_to_message_id`；仅发送者可在服务端
-时间两分钟内撤回，保留消息身份但清除可见正文/文件引用，并同步在线参与者。全文搜索仍
-属于阶段 9。
+时间两分钟内撤回，保留消息身份但清除可见正文/文件引用，并同步在线参与者。会话内
+搜索只读取当前私聊/房间的未撤回文字消息，以消息 ID 游标分页；服务端先验证好友关系
+或持久化房间成员关系，文件名和文件正文不参与搜索。
 
 ## 7. 房间与群聊
 
@@ -169,8 +170,9 @@ sequenceDiagram
 失败上传会等待当前写入结束并删除临时/最终路径；HTTP 请求中途断开或流错误会主动
 终止文件/输出流后清理，不等待永远不会到来的 multipart `close`。C++ 端依赖“已通过内部密钥认证的
 回环网关”提供文件存在性声明，不会跨进程再次访问网关文件系统；若同一主机或密钥已
-失陷，这个最小信任边界不再成立。当前网关的 `/uploads/` 仍无需身份即可读取，但生产
-Nginx 模板没有暴露该路由；短期签名下载和会话权限检查属于后续阶段。
+失陷，这个最小信任边界不再成立。下载前必须用 Bearer 会话令牌申请短期授权 URL；
+网关对 `/uploads/` 的 HMAC 查询进行过期时间和签名校验，Nginx 模板只把该受检路径
+转发到回环网关。
 
 文件系统与 SQLite 不是一个事务：后端明确拒绝注册时网关会删文件；但若 C++ 已提交
 元数据而 HTTP 网关恰好在收到响应前超时，网关可能删掉文件并留下孤立元数据。当前
@@ -231,6 +233,10 @@ TURN 中继当前明确延期，因此某些 NAT 环境仍可能无法建立媒�
 - `ws-gateway/config.test.js`：生产 PM2 配置缺少 32+ 字符共享密钥时拒绝加载。
 - `ws-gateway/runtime-config.test.js`：显式非法数字配置和不一致心跳配置启动失败。
 - `ci_workflow_test.js`：CI 必须覆盖 C++/CTest、Qt 和网关，且不得包含部署、SSH 或压测。
+- `history_search_storage_test.cc` / `history_search_e2e_test.js`：文字过滤、字面通配符、
+  分页以及好友/房间成员授权。
+- `deployment_readiness_test.js`：未知目标门禁、模板去历史目标值、Nginx 路由和 PM2
+  fail-closed 配置。
 - `stress-test/stress_test.py`：注册/密码登录、私聊好友配对、房间与协议忠实压力链路；
   `tools/StressClient.cc` 使用测试账号和自有房间完成 C++ 烟雾压测。
 - 两套压测都直接连接 8888/TCP，不经过 WebSocket/HTTP 网关；阶段 1 的结果只能证明
@@ -239,10 +245,11 @@ TURN 中继当前明确延期，因此某些 NAT 环境仍可能无法建立媒�
 
 ## 13. 部署结构与硬边界
 
-- `deploy/chat-server.service`：systemd 管理 C++ 服务和数据库路径。
-- `deploy/ecosystem.config.cjs`：PM2 管理 Node 网关和环境变量。
-- `deploy/aletheia-chat.nginx`：静态页面、WebSocket 和 HTTPS 模板；上传/下载路由故意
-  缺席，直到下载鉴权阶段通过审查。
+- `deploy/chat-server.service`：待新目标确认后渲染的 systemd token 模板。
+- `deploy/ecosystem.config.cjs`：PM2 管理 Node 网关和原生 TCP TLS 入口；目标路径、
+  Origin、证书和密钥缺失时拒绝加载。
+- `deploy/chatservice.nginx.template`：静态页面、WebSocket、上传、授权 URL 和签名下载
+  的 token 化 HTTPS 模板。
 - `deploy/README.md`：先备份、测试环境迁移、回滚和生产顺序。
 
 本阶段只在本地验证，没有修改或重启线上服务，也没有推送 Git。任何真实数据库迁移

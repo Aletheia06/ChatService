@@ -185,6 +185,19 @@ void ChatClient::requestRoomHistory(const QString& room, int limit)
   sendLine(Protocol::buildRoomHistoryRequest(room, limit));
 }
 
+void ChatClient::requestHistorySearch(const QString& conversationType,
+                                      const QString& conversationId,
+                                      const QString& query,
+                                      int limit,
+                                      qint64 beforeMessageId)
+{
+  sendLine(Protocol::buildHistorySearchRequest(conversationType,
+                                               conversationId,
+                                               query,
+                                               limit,
+                                               beforeMessageId));
+}
+
 void ChatClient::onEncrypted()
 {
   if (reconnecting_ && !sessionToken_.isEmpty())
@@ -507,6 +520,24 @@ void ChatClient::handleObject(const QJsonObject& object)
     }
     emit roomHistoryReceived(Protocol::stringValue(object, "room"),
                              messages.toArray());
+    return;
+  }
+
+  if (type == "search_history_result")
+  {
+    const QJsonValue messages = object.value("messages");
+    if (!messages.isArray())
+    {
+      emit errorMessage("Invalid history search response");
+      return;
+    }
+    emit historySearchReceived(
+        Protocol::stringValue(object, "conversation_type"),
+        Protocol::stringValue(object, "conversation_id"),
+        Protocol::stringValue(object, "query"),
+        messages.toArray(),
+        Protocol::boolValue(object, "has_more"),
+        Protocol::int64Value(object, "next_before_message_id"));
     return;
   }
 

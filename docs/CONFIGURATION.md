@@ -2,8 +2,8 @@
 
 This file is the concise source of truth for runtime and CI configuration.
 Defaults are for local development only. The cloud target remains
-`UNKNOWN / BLOCKED`; values in historical deployment templates are not an
-authorized target and must not be executed without the gate in
+`UNKNOWN / BLOCKED`; values from repository history are not an authorized
+target and must not be executed without the gate in
 `deploy/TARGET_STATUS.md`.
 
 ## C++ server
@@ -46,6 +46,16 @@ different value.
 | `CORS_ORIGIN` | `*` | Local fallback; production template selects an exact allowed origin |
 | `CHATSERVICE_INTERNAL_SECRET` | empty | Empty keeps text/WebSocket service available but makes upload/download endpoints fail closed |
 
+## Deployment template inputs
+
+`deploy/ecosystem.config.cjs` has no target-path or public TLS defaults. It
+requires absolute Linux values for `CHATSERVICE_INSTALL_DIR`,
+`CHATSERVICE_STATE_DIR`, `TLS_CERT_FILE`, and `TLS_KEY_FILE`, plus explicit
+`TLS_LISTEN_HOST`, `TLS_LISTEN_PORT`, `WS_ALLOWED_ORIGINS`, and the shared
+`CHATSERVICE_INTERNAL_SECRET`. The tokenized systemd and Nginx files remain
+non-executable until every `@TOKEN@` is rendered from a newly confirmed target
+inventory.
+
 ## Qt client
 
 The Qt client defaults to TLS `localhost:9443` in
@@ -61,8 +71,9 @@ repository permissions and bounded timeouts:
 
 - a clean Ubuntu C++ configure/build plus CTest (protocol, database, and unit tests);
 - a clean Ubuntu Qt configure/build, including the TLS probe target;
-- Node 24 gateway dependency installation, syntax checks, and tests.
+- Node 24 gateway dependency installation, syntax checks, tests, and local
+  deployment-template policy checks.
 
-The workflow contains no deployment, SSH, file synchronization, production
-secrets, pressure tests, or production service access. It does not replace the
-final local end-to-end and deployment-readiness checks in phase 9.
+The workflow performs no deployment, SSH, file synchronization, pressure test,
+or production service access and reads no production secrets. Local template
+checks do not authorize a cloud target.

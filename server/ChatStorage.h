@@ -249,6 +249,13 @@ class ChatStorage
                                        int limit,
                                        int64_t beforeTimestamp);
 
+  std::vector<Message> searchMessages(const std::string& conversationType,
+                                      const std::string& conversationId,
+                                      const std::string& query,
+                                      int limit,
+                                      int64_t beforeMessageId,
+                                      bool* hasMore);
+
   bool dumpAllMessagesJson(const std::string& outputPath,
                            std::string* error);
 

@@ -15,7 +15,7 @@ const { parse } = require(path.resolve(
 const repositoryRoot = path.resolve(__dirname, '..');
 const workflowPath = path.join(repositoryRoot, '.github', 'workflows', 'ci.yml');
 
-test('CI builds and tests the approved phase 8 surface only', () => {
+test('CI covers the approved local surface without remote operations', () => {
   const workflow = fs.readFileSync(workflowPath, 'utf8');
   const parsed = parse(workflow);
 
@@ -71,13 +71,16 @@ test('CI builds and tests the approved phase 8 surface only', () => {
   assert.match(gatewayRuns, /npm ci/);
   assert.match(gatewayRuns, /npm run check/);
   assert.match(gatewayRuns, /npm test/);
-  assert.match(gatewayRuns, /node --test tests\/ci_workflow_test\.js/);
+  assert.match(
+    gatewayRuns,
+    /node --test tests\/ci_workflow_test\.js tests\/deployment_readiness_test\.js/
+  );
   assert.equal(parsed.jobs.gateway.steps.filter(
     (step) => step['working-directory'] === 'ws-gateway'
   ).length >= 3, true);
 
   assert.doesNotMatch(
     `${allRuns}\n${workflow}`,
-    /stress[-_ ]?test|stress_client|\b(?:ssh|scp|sftp|rsync|kubectl|terraform|ansible|pm2|systemctl)\b|npm\s+run\s+deploy|\bdeploy(?:ment)?\b|secrets\./i
+    /stress[-_ ]?test|stress_client|\b(?:ssh|scp|sftp|rsync|kubectl|terraform|ansible|pm2|systemctl)\b|npm\s+run\s+deploy|secrets\./i
   );
 });
