@@ -1,3 +1,5 @@
+// SAFETY INTERLOCK: the current cloud target is UNKNOWN. This historical template
+// must not be used to start or restart services until deploy/TARGET_STATUS.md is satisfied.
 const internalSecret = process.env.CHATSERVICE_INTERNAL_SECRET || '';
 
 if (internalSecret.length < 32) {

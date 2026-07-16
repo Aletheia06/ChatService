@@ -1,5 +1,14 @@
 # Staged Deployment Procedure
 
+> **DEPLOYMENT BLOCKED — CURRENT CLOUD TARGET UNKNOWN**
+>
+> This document and every file in this directory may contain historical deployment
+> examples. Historical IP addresses, accounts, paths, configuration values, keys,
+> and deployment records are invalid and must not be reused. Do not connect, copy
+> files, migrate data, restart services, or deploy until the user supplies the
+> current target and explicitly confirms it immediately before the operation.
+> See `TARGET_STATUS.md` for the required confirmation gate.
+
 These steps are for local/staging validation only. Phase 1 explicitly forbids
 production deployment; stop after the staging checks below.
 

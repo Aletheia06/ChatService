@@ -1,3 +1,5 @@
+# SAFETY INTERLOCK: the current cloud target is UNKNOWN. This historical template
+# must not be installed or reloaded until deploy/TARGET_STATUS.md is satisfied.
 server {
     server_name aletheia6.top www.aletheia6.top;
 
