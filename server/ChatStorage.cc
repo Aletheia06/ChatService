@@ -15,7 +15,7 @@ namespace
 
 const int kDefaultHistoryLimit = 50;
 const int kMaxHistoryLimit = 500;
-const int kSchemaVersion = 1;
+const int kSchemaVersion = 2;
 
 int sanitizeLimit(int limit)
 {
@@ -137,6 +137,27 @@ bool userIdsAreFriends(sqlite3* db, int64_t userA, int64_t userB)
   const bool found = sqlite3_step(statement) == SQLITE_ROW;
   sqlite3_finalize(statement);
   return found;
+}
+
+bool userIdsAreBlocked(sqlite3* db, int64_t userA, int64_t userB)
+{
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT 1 FROM blocks WHERE "
+      "(blocker_id = ? AND blocked_id = ?) OR "
+      "(blocker_id = ? AND blocked_id = ?);";
+  if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return true;
+  }
+  sqlite3_bind_int64(statement, 1, userA);
+  sqlite3_bind_int64(statement, 2, userB);
+  sqlite3_bind_int64(statement, 3, userB);
+  sqlite3_bind_int64(statement, 4, userA);
+  const int stepStatus = sqlite3_step(statement);
+  const bool blocked = stepStatus != SQLITE_DONE;
+  sqlite3_finalize(statement);
+  return blocked;
 }
 
 void writeJsonField(std::ostream& stream,
@@ -309,6 +330,15 @@ bool ChatStorage::migrate()
            "WHERE status = 'pending';") &&
       exec("CREATE INDEX IF NOT EXISTS idx_friend_requests_recipient "
            "ON friend_requests(to_user_id, status, created_at);") &&
+      exec("CREATE TABLE IF NOT EXISTS blocks ("
+           "blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "created_at INTEGER NOT NULL,"
+           "PRIMARY KEY(blocker_id, blocked_id),"
+           "CHECK(blocker_id <> blocked_id)"
+           ");") &&
+      exec("CREATE INDEX IF NOT EXISTS idx_blocks_blocked "
+           "ON blocks(blocked_id, blocker_id);") &&
       exec("CREATE TABLE IF NOT EXISTS rooms ("
            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
            "name TEXT NOT NULL UNIQUE,"
@@ -367,7 +397,9 @@ bool ChatStorage::migrate()
            "ON messages(file_id);") &&
       exec("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
            "VALUES (1, CAST(strftime('%s','now') AS INTEGER));") &&
-      exec("PRAGMA user_version=1;");
+      exec("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+           "VALUES (2, CAST(strftime('%s','now') AS INTEGER));") &&
+      exec("PRAGMA user_version=2;");
 
   if (!indexesOk)
   {
@@ -859,6 +891,11 @@ bool ChatStorage::createFriendRequest(int64_t requesterId,
     *error = "users are already friends";
     return false;
   }
+  if (userIdsAreBlocked(db_, requesterId, targetId))
+  {
+    *error = "friend request is not allowed";
+    return false;
+  }
 
   sqlite3_stmt* pending = NULL;
   const char* pendingSql =
@@ -966,6 +1003,13 @@ bool ChatStorage::respondToFriendRequest(int64_t userId,
   if (!exec("BEGIN IMMEDIATE;"))
   {
     *error = "failed to start friend request transaction";
+    return false;
+  }
+
+  if (userIdsAreBlocked(db_, fromId, toId))
+  {
+    exec("ROLLBACK;");
+    *error = "friend request is not allowed";
     return false;
   }
 
@@ -1096,7 +1140,195 @@ bool ChatStorage::areFriends(const std::string& userA,
   const int64_t userAId = found ? sqlite3_column_int64(statement, 0) : 0;
   const int64_t userBId = found ? sqlite3_column_int64(statement, 1) : 0;
   sqlite3_finalize(statement);
-  return found && userIdsAreFriends(db_, userAId, userBId);
+  return found && !userIdsAreBlocked(db_, userAId, userBId) &&
+      userIdsAreFriends(db_, userAId, userBId);
+}
+
+bool ChatStorage::blockUser(int64_t blockerId,
+                            const std::string& blockedUsername,
+                            int64_t timestamp,
+                            UserSummary* blockedUser,
+                            std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!exec("BEGIN IMMEDIATE;"))
+  {
+    *error = "failed to start block transaction";
+    return false;
+  }
+
+  sqlite3_stmt* target = NULL;
+  const char* targetSql =
+      "SELECT id, username, display_name, avatar_url, status FROM users "
+      "WHERE username = ? AND status = 'active';";
+  if (sqlite3_prepare_v2(db_, targetSql, -1, &target, NULL) != SQLITE_OK)
+  {
+    exec("ROLLBACK;");
+    *error = "failed to find user to block";
+    return false;
+  }
+  bindText(target, 1, blockedUsername);
+  if (sqlite3_step(target) != SQLITE_ROW)
+  {
+    sqlite3_finalize(target);
+    exec("ROLLBACK;");
+    *error = "user not found";
+    return false;
+  }
+  *blockedUser = userSummaryFromStatement(target);
+  sqlite3_finalize(target);
+  if (blockedUser->id == blockerId)
+  {
+    exec("ROLLBACK;");
+    *error = "cannot block yourself";
+    return false;
+  }
+
+  sqlite3_stmt* insert = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "INSERT INTO blocks(blocker_id, blocked_id, created_at) "
+                        "VALUES (?, ?, ?);",
+                        -1,
+                        &insert,
+                        NULL) != SQLITE_OK)
+  {
+    exec("ROLLBACK;");
+    *error = "failed to prepare block";
+    return false;
+  }
+  sqlite3_bind_int64(insert, 1, blockerId);
+  sqlite3_bind_int64(insert, 2, blockedUser->id);
+  sqlite3_bind_int64(insert, 3, timestamp);
+  const bool inserted = sqlite3_step(insert) == SQLITE_DONE;
+  const int insertStatus = sqlite3_extended_errcode(db_);
+  sqlite3_finalize(insert);
+  if (!inserted)
+  {
+    exec("ROLLBACK;");
+    *error = insertStatus == SQLITE_CONSTRAINT_PRIMARYKEY ||
+                     insertStatus == SQLITE_CONSTRAINT_UNIQUE
+                 ? "user is already blocked"
+                 : "failed to block user";
+    return false;
+  }
+
+  sqlite3_stmt* friendship = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "DELETE FROM friendships WHERE user_low = ? "
+                        "AND user_high = ?;",
+                        -1,
+                        &friendship,
+                        NULL) != SQLITE_OK)
+  {
+    exec("ROLLBACK;");
+    *error = "failed to remove friendship while blocking";
+    return false;
+  }
+  sqlite3_bind_int64(friendship, 1, std::min(blockerId, blockedUser->id));
+  sqlite3_bind_int64(friendship, 2, std::max(blockerId, blockedUser->id));
+  const bool friendshipRemoved = sqlite3_step(friendship) == SQLITE_DONE;
+  sqlite3_finalize(friendship);
+  if (!friendshipRemoved)
+  {
+    exec("ROLLBACK;");
+    *error = "failed to remove friendship while blocking";
+    return false;
+  }
+
+  sqlite3_stmt* requests = NULL;
+  const char* requestSql =
+      "UPDATE friend_requests SET status = 'rejected', responded_at = ? "
+      "WHERE status = 'pending' AND ((from_user_id = ? AND to_user_id = ?) "
+      "OR (from_user_id = ? AND to_user_id = ?));";
+  if (sqlite3_prepare_v2(db_, requestSql, -1, &requests, NULL) != SQLITE_OK)
+  {
+    exec("ROLLBACK;");
+    *error = "failed to reject friend requests while blocking";
+    return false;
+  }
+  sqlite3_bind_int64(requests, 1, timestamp);
+  sqlite3_bind_int64(requests, 2, blockerId);
+  sqlite3_bind_int64(requests, 3, blockedUser->id);
+  sqlite3_bind_int64(requests, 4, blockedUser->id);
+  sqlite3_bind_int64(requests, 5, blockerId);
+  const bool requestsRejected = sqlite3_step(requests) == SQLITE_DONE;
+  sqlite3_finalize(requests);
+  if (!requestsRejected || !exec("COMMIT;"))
+  {
+    exec("ROLLBACK;");
+    *error = "failed to commit block";
+    return false;
+  }
+  return true;
+}
+
+bool ChatStorage::unblockUser(int64_t blockerId,
+                              const std::string& blockedUsername,
+                              std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* remove = NULL;
+  const char* sql =
+      "DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = "
+      "(SELECT id FROM users WHERE username = ?);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &remove, NULL) != SQLITE_OK)
+  {
+    *error = "failed to prepare unblock";
+    return false;
+  }
+  sqlite3_bind_int64(remove, 1, blockerId);
+  bindText(remove, 2, blockedUsername);
+  const bool removed = sqlite3_step(remove) == SQLITE_DONE &&
+                       sqlite3_changes(db_) == 1;
+  sqlite3_finalize(remove);
+  if (!removed)
+  {
+    *error = "blocked user not found";
+  }
+  return removed;
+}
+
+std::vector<UserSummary> ChatStorage::listBlockedUsers(int64_t blockerId)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<UserSummary> users;
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT u.id, u.username, u.display_name, u.avatar_url, u.status "
+      "FROM blocks b JOIN users u ON u.id = b.blocked_id "
+      "WHERE b.blocker_id = ? ORDER BY u.username COLLATE NOCASE;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return users;
+  }
+  sqlite3_bind_int64(statement, 1, blockerId);
+  while (sqlite3_step(statement) == SQLITE_ROW)
+  {
+    users.push_back(userSummaryFromStatement(statement));
+  }
+  sqlite3_finalize(statement);
+  return users;
+}
+
+bool ChatStorage::blocksEitherDirection(const std::string& userA,
+                                        const std::string& userB)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* users = NULL;
+  const char* sql =
+      "SELECT a.id, b.id FROM users a, users b "
+      "WHERE a.username = ? AND b.username = ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &users, NULL) != SQLITE_OK)
+  {
+    return true;
+  }
+  bindText(users, 1, userA);
+  bindText(users, 2, userB);
+  const bool found = sqlite3_step(users) == SQLITE_ROW;
+  const int64_t userAId = found ? sqlite3_column_int64(users, 0) : 0;
+  const int64_t userBId = found ? sqlite3_column_int64(users, 1) : 0;
+  sqlite3_finalize(users);
+  return !found || userIdsAreBlocked(db_, userAId, userBId);
 }
 
 bool ChatStorage::savePrivateMessage(const std::string& sender,

@@ -107,6 +107,18 @@ void ChatSession::handleRequest(const JsonObject& request)
     server_->removeFriend(shared_from_this(),
                           fieldOrEmpty(request, "target"));
   }
+  else if (type == "blocked_users")
+  {
+    server_->sendBlockedUsers(shared_from_this());
+  }
+  else if (type == "block_user")
+  {
+    server_->blockUser(shared_from_this(), fieldOrEmpty(request, "target"));
+  }
+  else if (type == "unblock_user")
+  {
+    server_->unblockUser(shared_from_this(), fieldOrEmpty(request, "target"));
+  }
   else if (type == "private")
   {
     server_->sendPrivate(shared_from_this(),

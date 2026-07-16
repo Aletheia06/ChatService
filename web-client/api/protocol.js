@@ -17,6 +17,8 @@ window.ChatProtocol = Object.freeze({
     FRIEND_REQUESTS: 'friend_requests',
     FRIEND_REQUEST_RECEIVED: 'friend_request_received',
     FRIEND_REQUEST_RESULT: 'friend_request_result',
+    BLOCKED_USERS: 'blocked_users',
+    BLOCK_RESULT: 'block_result',
     SEARCH_USER_RESULT: 'search_user_result',
     FRIEND_ONLINE: 'friend_online',
     FRIEND_OFFLINE: 'friend_offline',

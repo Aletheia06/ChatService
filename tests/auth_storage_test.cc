@@ -371,6 +371,114 @@ int main()
     return 13;
   }
 
+  chatservice::UserSummary blockedUser;
+  if (!friends.blockUser(alice.id, "bob", &blockedUser, &error) ||
+      blockedUser.username != "bob" ||
+      friends.areFriends("alice", "bob"))
+  {
+    return 46;
+  }
+  const std::vector<chatservice::UserSummary> aliceBlocks =
+      friends.blockedUsers(alice.id);
+  if (aliceBlocks.size() != 1 || aliceBlocks[0].username != "bob" ||
+      !friends.blockedUsers(bob.id).empty() ||
+      !friends.blocksEitherDirection("alice", "bob"))
+  {
+    return 47;
+  }
+  chatservice::FriendRequest blockedRequest;
+  if (friends.sendRequest(alice.id, "bob", &blockedRequest, &error) ||
+      friends.sendRequest(bob.id, "alice", &blockedRequest, &error))
+  {
+    return 48;
+  }
+  if (!friends.unblockUser(alice.id, "bob", &error) ||
+      friends.areFriends("alice", "bob") ||
+      friends.blocksEitherDirection("alice", "bob"))
+  {
+    return 49;
+  }
+  chatservice::FriendRequest pendingAfterUnblock;
+  if (!friends.sendRequest(bob.id,
+                           "alice",
+                           &pendingAfterUnblock,
+                           &error) ||
+      !friends.blockUser(alice.id, "bob", &blockedUser, &error))
+  {
+    return 50;
+  }
+  std::string blockedPeer;
+  if (friends.respondToRequest(alice.id,
+                               pendingAfterUnblock.id,
+                               true,
+                               &blockedPeer,
+                               &error) ||
+      !friends.unblockUser(alice.id, "bob", &error))
+  {
+    return 51;
+  }
+  chatservice::FriendRequest restoredRequest;
+  if (!friends.sendRequest(bob.id, "alice", &restoredRequest, &error) ||
+      !friends.respondToRequest(alice.id,
+                                restoredRequest.id,
+                                true,
+                                &blockedPeer,
+                                &error) ||
+      !friends.areFriends("alice", "bob"))
+  {
+    return 52;
+  }
+
+  const std::string blockPersistencePath =
+      "chat_block_persistence_test.sqlite3";
+  std::remove(blockPersistencePath.c_str());
+  std::remove((blockPersistencePath + "-wal").c_str());
+  std::remove((blockPersistencePath + "-shm").c_str());
+  {
+    chatservice::ChatStorage blockStorage;
+    if (!blockStorage.init(blockPersistencePath))
+    {
+      return 53;
+    }
+    chatservice::AuthService blockAuth(&blockStorage);
+    chatservice::FriendService blockFriends(&blockStorage);
+    chatservice::User owner;
+    chatservice::User target;
+    if (!blockAuth.registerUser("block_owner",
+                                "Block Owner",
+                                "block-owner-password",
+                                &owner,
+                                &error) ||
+        !blockAuth.registerUser("block_target",
+                                "Block Target",
+                                "block-target-password",
+                                &target,
+                                &error) ||
+        !blockFriends.blockUser(owner.id,
+                                target.username,
+                                &blockedUser,
+                                &error))
+    {
+      return 54;
+    }
+  }
+  {
+    chatservice::ChatStorage reopenedBlockStorage;
+    if (!reopenedBlockStorage.init(blockPersistencePath))
+    {
+      return 55;
+    }
+    chatservice::FriendService reopenedBlockFriends(&reopenedBlockStorage);
+    chatservice::User owner;
+    if (!reopenedBlockStorage.findUserByUsername("block_owner", &owner) ||
+        reopenedBlockFriends.blockedUsers(owner.id).size() != 1 ||
+        !reopenedBlockFriends.blocksEitherDirection("block_owner",
+                                                    "block_target"))
+    {
+      return 56;
+    }
+  }
+
   sqlite3* statusDb = NULL;
   if (sqlite3_open(path.c_str(), &statusDb) != SQLITE_OK ||
       sqlite3_exec(statusDb,
@@ -393,13 +501,212 @@ int main()
     return 22;
   }
 
+  const char* v1SchemaSql = R"SQL(
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at INTEGER NOT NULL
+      );
+      INSERT INTO schema_migrations(version, applied_at) VALUES (1, 1);
+      CREATE TABLE users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        display_name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        avatar_url TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_login_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'active',
+        bio TEXT
+      );
+      CREATE TABLE sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        revoked_at INTEGER,
+        last_seen_at INTEGER NOT NULL
+      );
+      CREATE INDEX idx_sessions_user ON sessions(user_id, expires_at);
+      CREATE TABLE friendships (
+        user_low INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_high INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(user_low, user_high),
+        CHECK(user_low < user_high)
+      );
+      CREATE INDEX idx_friendships_high ON friendships(user_high);
+      CREATE TABLE friend_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        from_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        to_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL,
+        responded_at INTEGER,
+        CHECK(from_user_id <> to_user_id)
+      );
+      CREATE UNIQUE INDEX idx_friend_requests_pending
+        ON friend_requests(from_user_id, to_user_id)
+        WHERE status = 'pending';
+      CREATE INDEX idx_friend_requests_recipient
+        ON friend_requests(to_user_id, status, created_at);
+      CREATE TABLE rooms (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE room_members (
+        room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        joined_at INTEGER NOT NULL,
+        PRIMARY KEY(room_id, user_id)
+      );
+      CREATE TABLE files (
+        file_id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        original_filename TEXT NOT NULL,
+        stored_filename TEXT NOT NULL UNIQUE,
+        mime_type TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        checksum TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX idx_files_user ON files(user_id, created_at);
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_type TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        receiver TEXT,
+        room_id TEXT,
+        content TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        message_type TEXT NOT NULL DEFAULT 'text',
+        file_id TEXT REFERENCES files(file_id)
+      );
+      CREATE INDEX idx_messages_conversation_time
+        ON messages(conversation_type, conversation_id, created_at);
+      CREATE INDEX idx_messages_file ON messages(file_id);
+      PRAGMA user_version = 1;
+  )SQL";
+
+  const std::string v1UpgradePath = "chat_auth_v1_upgrade_test.sqlite3";
+  std::remove(v1UpgradePath.c_str());
+  sqlite3* migrationDb = NULL;
+  if (sqlite3_open(v1UpgradePath.c_str(), &migrationDb) != SQLITE_OK ||
+      sqlite3_exec(migrationDb,
+                   v1SchemaSql,
+                   NULL,
+                   NULL,
+                   NULL) != SQLITE_OK)
+  {
+    if (migrationDb != NULL)
+    {
+      sqlite3_close(migrationDb);
+    }
+    return 57;
+  }
+  sqlite3_close(migrationDb);
+  {
+    chatservice::ChatStorage v1Upgrade;
+    if (!v1Upgrade.init(v1UpgradePath))
+    {
+      return 58;
+    }
+  }
+  sqlite3_stmt* migrationCheck = NULL;
+  if (sqlite3_open(v1UpgradePath.c_str(), &migrationDb) != SQLITE_OK ||
+      sqlite3_prepare_v2(
+          migrationDb,
+          "SELECT (SELECT user_version FROM pragma_user_version), "
+          "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' "
+          "AND name = 'blocks'), "
+          "EXISTS(SELECT 1 FROM schema_migrations WHERE version = 2);",
+          -1,
+          &migrationCheck,
+          NULL) != SQLITE_OK ||
+      sqlite3_step(migrationCheck) != SQLITE_ROW ||
+      sqlite3_column_int(migrationCheck, 0) != 2 ||
+      sqlite3_column_int(migrationCheck, 1) != 1 ||
+      sqlite3_column_int(migrationCheck, 2) != 1)
+  {
+    if (migrationCheck != NULL)
+    {
+      sqlite3_finalize(migrationCheck);
+    }
+    if (migrationDb != NULL)
+    {
+      sqlite3_close(migrationDb);
+    }
+    return 59;
+  }
+  sqlite3_finalize(migrationCheck);
+  sqlite3_close(migrationDb);
+
+  const std::string v1FailurePath =
+      "chat_auth_v1_migration_failure_test.sqlite3";
+  std::remove(v1FailurePath.c_str());
+  migrationDb = NULL;
+  if (sqlite3_open(v1FailurePath.c_str(), &migrationDb) != SQLITE_OK ||
+      sqlite3_exec(
+          migrationDb,
+          (std::string(v1SchemaSql) +
+           "CREATE TRIGGER fail_v2_migration BEFORE INSERT "
+           "ON schema_migrations WHEN NEW.version = 2 "
+           "BEGIN SELECT RAISE(ABORT, 'forced v2 failure'); END;").c_str(),
+          NULL,
+          NULL,
+          NULL) != SQLITE_OK)
+  {
+    if (migrationDb != NULL)
+    {
+      sqlite3_close(migrationDb);
+    }
+    return 60;
+  }
+  sqlite3_close(migrationDb);
+  chatservice::ChatStorage failedV1Upgrade;
+  if (failedV1Upgrade.init(v1FailurePath))
+  {
+    return 61;
+  }
+  migrationDb = NULL;
+  migrationCheck = NULL;
+  if (sqlite3_open(v1FailurePath.c_str(), &migrationDb) != SQLITE_OK ||
+      sqlite3_prepare_v2(
+          migrationDb,
+          "SELECT (SELECT user_version FROM pragma_user_version), "
+          "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' "
+          "AND name = 'blocks');",
+          -1,
+          &migrationCheck,
+          NULL) != SQLITE_OK ||
+      sqlite3_step(migrationCheck) != SQLITE_ROW ||
+      sqlite3_column_int(migrationCheck, 0) != 1 ||
+      sqlite3_column_int(migrationCheck, 1) != 0)
+  {
+    if (migrationCheck != NULL)
+    {
+      sqlite3_finalize(migrationCheck);
+    }
+    if (migrationDb != NULL)
+    {
+      sqlite3_close(migrationDb);
+    }
+    return 62;
+  }
+  sqlite3_finalize(migrationCheck);
+  sqlite3_close(migrationDb);
+
   const std::string newerUserVersionPath =
       "chat_auth_newer_user_version_test.sqlite3";
   std::remove(newerUserVersionPath.c_str());
   sqlite3* newerDb = NULL;
   if (sqlite3_open(newerUserVersionPath.c_str(), &newerDb) != SQLITE_OK ||
       sqlite3_exec(newerDb,
-                   "PRAGMA user_version = 2;",
+                   "PRAGMA user_version = 3;",
                    NULL,
                    NULL,
                    NULL) != SQLITE_OK)
@@ -426,7 +733,7 @@ int main()
                    "CREATE TABLE schema_migrations ("
                    "version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);"
                    "INSERT INTO schema_migrations(version, applied_at) "
-                   "VALUES (2, 1);",
+                   "VALUES (3, 1);",
                    NULL,
                    NULL,
                    NULL) != SQLITE_OK)

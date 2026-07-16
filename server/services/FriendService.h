@@ -32,6 +32,16 @@ class FriendService
                     std::string* error);
   bool areFriends(const std::string& userA,
                   const std::string& userB) const;
+  bool blockUser(int64_t blockerId,
+                 const std::string& blockedUsername,
+                 UserSummary* blockedUser,
+                 std::string* error);
+  bool unblockUser(int64_t blockerId,
+                   const std::string& blockedUsername,
+                   std::string* error);
+  std::vector<UserSummary> blockedUsers(int64_t blockerId) const;
+  bool blocksEitherDirection(const std::string& userA,
+                             const std::string& userB) const;
 
  private:
   ChatStorage* storage_;

@@ -471,14 +471,48 @@ std::string buildUserSearchResponse(
                           users[i].displayName,
                           &first);
     appendJsonStringField(&stream, "avatar_url", users[i].avatarUrl, &first);
+    const bool isFriend =
+        friendService.areFriends(requester, users[i].username);
     appendJsonBoolField(&stream,
                         "online",
-                        userManager.isOnline(users[i].username),
+                        isFriend && userManager.isOnline(users[i].username),
                         &first);
     appendJsonBoolField(&stream,
                         "is_friend",
-                        friendService.areFriends(requester, users[i].username),
+                        isFriend,
                         &first);
+    stream << "}";
+  }
+  stream << "]}\n";
+  return stream.str();
+}
+
+std::string buildBlockedUsersResponse(
+    const std::vector<UserSummary>& blockedUsers)
+{
+  std::ostringstream stream;
+  stream << "{\"type\":\"blocked_users\",\"users\":[";
+  for (std::size_t i = 0; i < blockedUsers.size(); ++i)
+  {
+    if (i != 0)
+    {
+      stream << ",";
+    }
+    stream << "{";
+    bool first = true;
+    appendJsonIntField(&stream, "user_id", blockedUsers[i].id, &first);
+    appendJsonStringField(&stream,
+                          "username",
+                          blockedUsers[i].username,
+                          &first);
+    appendJsonStringField(&stream,
+                          "display_name",
+                          blockedUsers[i].displayName,
+                          &first);
+    appendJsonStringField(&stream,
+                          "avatar_url",
+                          blockedUsers[i].avatarUrl,
+                          &first);
     stream << "}";
   }
   stream << "]}\n";
@@ -904,6 +938,7 @@ void ChatServer::changePassword(const ChatSessionPtr& session,
 
 void ChatServer::sendOnlineUsers(const ChatSessionPtr& session)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -934,6 +969,7 @@ void ChatServer::sendOnlineUsers(const ChatSessionPtr& session)
 
 void ChatServer::sendFriends(const ChatSessionPtr& session)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -952,6 +988,7 @@ void ChatServer::sendFriends(const ChatSessionPtr& session)
 void ChatServer::searchUsers(const ChatSessionPtr& session,
                              const std::string& query)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -977,6 +1014,7 @@ void ChatServer::searchUsers(const ChatSessionPtr& session,
 
 void ChatServer::sendFriendRequests(const ChatSessionPtr& session)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -995,6 +1033,7 @@ void ChatServer::sendFriendRequests(const ChatSessionPtr& session)
 void ChatServer::sendFriendRequest(const ChatSessionPtr& session,
                                    const std::string& target)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -1035,6 +1074,7 @@ void ChatServer::respondToFriendRequest(const ChatSessionPtr& session,
                                         const std::string& requestIdText,
                                         bool accept)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -1095,6 +1135,7 @@ void ChatServer::respondToFriendRequest(const ChatSessionPtr& session,
 void ChatServer::removeFriend(const ChatSessionPtr& session,
                               const std::string& target)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -1130,10 +1171,126 @@ void ChatServer::removeFriend(const ChatSessionPtr& session,
   sendToUser(targetUser.username, event);
 }
 
+void ChatServer::sendBlockedUsers(const ChatSessionPtr& session)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+  session->connection()->send(
+      buildBlockedUsersResponse(friendService_.blockedUsers(user.id)));
+}
+
+void ChatServer::blockUser(const ChatSessionPtr& session,
+                           const std::string& target)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+
+  UserSummary blockedUser;
+  std::string error;
+  if (!friendService_.blockUser(user.id,
+                                target,
+                                &blockedUser,
+                                &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject response;
+  response["type"] = "block_result";
+  response["success"] = "true";
+  response["action"] = "blocked";
+  response["target"] = blockedUser.username;
+  session->connection()->getLoop()->queueInLoop(
+      [this, session, response]()
+      {
+        session->sendJson(response);
+        sendFriends(session);
+        sendBlockedUsers(session);
+      });
+
+  JsonObject event;
+  event["type"] = "friend_request_result";
+  event["success"] = "true";
+  event["action"] = "removed";
+  event["peer"] = username;
+  sendToUser(blockedUser.username, event);
+  const std::vector<muduo::net::TcpConnectionPtr> peerConnections =
+      userManager_.findAll(blockedUser.username);
+  for (std::size_t i = 0; i < peerConnections.size(); ++i)
+  {
+    const ChatSessionPtr peerSession = findSession(peerConnections[i]);
+    if (peerSession)
+    {
+      sendFriends(peerSession);
+      sendFriendRequests(peerSession);
+    }
+  }
+}
+
+void ChatServer::unblockUser(const ChatSessionPtr& session,
+                             const std::string& target)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+
+  User targetUser;
+  if (!storage_.findUserByUsername(target, &targetUser))
+  {
+    session->sendJson(makeErrorResponse("blocked user not found"));
+    return;
+  }
+  std::string error;
+  if (!friendService_.unblockUser(user.id, targetUser.username, &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject response;
+  response["type"] = "block_result";
+  response["success"] = "true";
+  response["action"] = "unblocked";
+  response["target"] = targetUser.username;
+  session->sendJson(response);
+  sendBlockedUsers(session);
+}
+
 void ChatServer::sendPrivate(const ChatSessionPtr& session,
                              const std::string& target,
                              const std::string& message)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string from;
   if (!requireLoggedIn(session, &from))
   {
@@ -1283,6 +1440,7 @@ void ChatServer::sendFileMessage(const ChatSessionPtr& session,
                                  const std::string& target,
                                  const std::string& fileId)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string from;
   if (!requireLoggedIn(session, &from))
   {
@@ -1464,6 +1622,7 @@ void ChatServer::sendPrivateHistory(const ChatSessionPtr& session,
                                     const std::string& limitText,
                                     const std::string& beforeText)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -1518,6 +1677,7 @@ void ChatServer::sendRoomHistory(const ChatSessionPtr& session,
 void ChatServer::handleCallRequest(const ChatSessionPtr& session,
                                    const JsonObject& request)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -1933,6 +2093,7 @@ void ChatServer::disconnectOtherSessionsLocked(
 void ChatServer::notifyFriendPresence(const std::string& username,
                                       bool online)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   User user;
   if (!storage_.findUserByUsername(username, &user))
   {

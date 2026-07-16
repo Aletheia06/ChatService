@@ -56,6 +56,11 @@ class ChatServer
                               bool accept);
   void removeFriend(const ChatSessionPtr& session,
                     const std::string& target);
+  void sendBlockedUsers(const ChatSessionPtr& session);
+  void blockUser(const ChatSessionPtr& session,
+                 const std::string& target);
+  void unblockUser(const ChatSessionPtr& session,
+                   const std::string& target);
   void sendPrivate(const ChatSessionPtr& session,
                    const std::string& target,
                    const std::string& message);
@@ -115,6 +120,7 @@ class ChatServer
   AuthService authService_;
   FriendService friendService_;
   std::mutex authStateMutex_;
+  std::recursive_mutex accessControlMutex_;
   std::string internalSecret_;
   ServerMetrics metrics_;
 };

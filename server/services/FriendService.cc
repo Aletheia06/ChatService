@@ -67,4 +67,34 @@ bool FriendService::areFriends(const std::string& userA,
   return storage_->areFriends(userA, userB);
 }
 
+bool FriendService::blockUser(int64_t blockerId,
+                              const std::string& blockedUsername,
+                              UserSummary* blockedUser,
+                              std::string* error)
+{
+  return storage_->blockUser(blockerId,
+                             blockedUsername,
+                             static_cast<int64_t>(time(NULL)),
+                             blockedUser,
+                             error);
+}
+
+bool FriendService::unblockUser(int64_t blockerId,
+                                const std::string& blockedUsername,
+                                std::string* error)
+{
+  return storage_->unblockUser(blockerId, blockedUsername, error);
+}
+
+std::vector<UserSummary> FriendService::blockedUsers(int64_t blockerId) const
+{
+  return storage_->listBlockedUsers(blockerId);
+}
+
+bool FriendService::blocksEitherDirection(const std::string& userA,
+                                          const std::string& userB) const
+{
+  return storage_->blocksEitherDirection(userA, userB);
+}
+
 }  // namespace chatservice

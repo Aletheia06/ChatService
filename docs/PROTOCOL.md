@@ -75,9 +75,21 @@ transaction; failure rolls both changes back. The current token remains valid.
 - `friends`
 - `friend_online`
 - `friend_offline`
+- `blocked_users`
+- `block_user` (`target`) -> `block_result`
+- `unblock_user` (`target`) -> `block_result`
 
 Private messages, private history, files, and video calls require an accepted
-friendship. Presence events are sent only to accepted friends.
+friendship. Presence events are sent only to accepted friends, and user search
+reports `online: false` for non-friends instead of exposing their connection
+state.
+
+Blocks are directed and persisted in schema version 2. Creating a block also
+removes the friendship and rejects pending friend requests in both directions
+inside the same SQLite transaction. While either direction is blocked, neither
+side can create a new friend request; without a friendship, private text/file
+messages, private history, and call invites remain unavailable. Unblocking
+removes only the caller's block and never recreates the old friendship.
 
 ## Messages And Files
 

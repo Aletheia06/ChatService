@@ -49,6 +49,7 @@ const state = {
   users: new Set(),
   friendPresence: new Map(),
   friendRequests: [],
+  blockedUsers: [],
   sessions: [],
   rooms: new Set(),
   conversations: new Map(),
@@ -95,6 +96,7 @@ const elements = {
   friendSearchButton: document.getElementById('friendSearchButton'),
   friendSearchResults: document.getElementById('friendSearchResults'),
   friendRequestsList: document.getElementById('friendRequestsList'),
+  blockedUsersList: document.getElementById('blockedUsersList'),
   roomsList: document.getElementById('roomsList'),
   createRoomButton: document.getElementById('createRoomButton'),
   joinRoomButton: document.getElementById('joinRoomButton'),
@@ -371,7 +373,13 @@ function renderUsers() {
       : (callBusy ? 'Finish the current call first' : `Call ${username}`);
     callButton.addEventListener('click', () => startVideoCall(username));
 
-    row.append(chatButton, callButton);
+    const blockButton = document.createElement('button');
+    blockButton.type = 'button';
+    blockButton.className = 'block-user-button';
+    blockButton.textContent = 'Block';
+    blockButton.addEventListener('click', () => requestBlock(username));
+
+    row.append(chatButton, callButton, blockButton);
     elements.usersList.appendChild(row);
   }
 }
@@ -383,19 +391,59 @@ function renderFriendSearchResults(users = []) {
     row.className = 'friend-tool-row';
     const label = document.createElement('span');
     label.textContent = `${user.online ? '●' : '○'} ${user.display_name || user.username} (@${user.username})`;
+    const actions = document.createElement('div');
+    actions.className = 'friend-tool-actions';
+    const blockedByMe = state.blockedUsers.some(
+      (blocked) => blocked.username === user.username
+    );
+    const addButton = document.createElement('button');
+    addButton.type = 'button';
+    addButton.className = 'secondary-button compact-button';
+    addButton.textContent = user.is_friend ? 'Friends' : (blockedByMe ? 'Blocked' : 'Add');
+    addButton.disabled = Boolean(user.is_friend) || blockedByMe;
+    addButton.addEventListener('click', () => {
+      sendMessage('send_friend_request', { target: user.username });
+      addButton.disabled = true;
+      addButton.textContent = 'Sent';
+    });
+    const blockButton = document.createElement('button');
+    blockButton.type = 'button';
+    blockButton.className = 'block-user-button compact-button';
+    blockButton.textContent = blockedByMe ? 'Blocked' : 'Block';
+    blockButton.disabled = blockedByMe;
+    blockButton.addEventListener('click', () => requestBlock(user.username));
+    actions.append(addButton, blockButton);
+    row.append(label, actions);
+    elements.friendSearchResults.appendChild(row);
+  }
+}
+
+function renderBlockedUsers() {
+  elements.blockedUsersList.innerHTML = '';
+  for (const user of state.blockedUsers) {
+    const row = document.createElement('div');
+    row.className = 'friend-tool-row';
+    const label = document.createElement('span');
+    label.textContent = `${user.display_name || user.username} (@${user.username})`;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'secondary-button compact-button';
-    button.textContent = user.is_friend ? 'Friends' : 'Add';
-    button.disabled = Boolean(user.is_friend);
+    button.textContent = 'Unblock';
     button.addEventListener('click', () => {
-      sendMessage('send_friend_request', { target: user.username });
+      sendMessage('unblock_user', { target: user.username });
       button.disabled = true;
-      button.textContent = 'Sent';
     });
     row.append(label, button);
-    elements.friendSearchResults.appendChild(row);
+    elements.blockedUsersList.appendChild(row);
   }
+}
+
+function requestBlock(username) {
+  if (!window.confirm(`Block ${username}? This also removes the friendship.`)) {
+    return;
+  }
+  setActionStatus(`Blocking ${username}...`);
+  sendMessage('block_user', { target: username });
 }
 
 function renderFriendRequests() {
@@ -1168,6 +1216,7 @@ function showMainWindow(username, token = '') {
   setMainControls();
   sendMessage('friends');
   sendMessage('friend_requests');
+  sendMessage('blocked_users');
   sendMessage('list_sessions');
 }
 
@@ -1305,6 +1354,24 @@ function handleServerMessage(message) {
     sendMessage('friends');
     sendMessage('friend_requests');
     setActionStatus(`Friend request ${message.action || 'updated'}.`);
+    return;
+  }
+
+  if (type === SERVER_TYPES.BLOCKED_USERS) {
+    state.blockedUsers = Array.isArray(message.users) ? message.users : [];
+    renderBlockedUsers();
+    return;
+  }
+
+  if (type === SERVER_TYPES.BLOCK_RESULT) {
+    sendMessage('friends');
+    sendMessage('friend_requests');
+    sendMessage('blocked_users');
+    setActionStatus(
+      message.action === 'unblocked'
+        ? `${message.target} unblocked. Friendship was not restored.`
+        : `${message.target} blocked.`
+    );
     return;
   }
 
@@ -1673,6 +1740,8 @@ function finishLogout(message = 'Logged out.') {
   state.users.clear();
   state.friendPresence.clear();
   state.friendRequests = [];
+  state.blockedUsers = [];
+  renderBlockedUsers();
   state.sessions = [];
   renderSessions();
   elements.oldPasswordInput.value = '';

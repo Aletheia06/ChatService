@@ -145,6 +145,17 @@ class ChatStorage
                     const std::string& peerUsername,
                     std::string* error);
   bool areFriends(const std::string& userA, const std::string& userB);
+  bool blockUser(int64_t blockerId,
+                 const std::string& blockedUsername,
+                 int64_t timestamp,
+                 UserSummary* blockedUser,
+                 std::string* error);
+  bool unblockUser(int64_t blockerId,
+                   const std::string& blockedUsername,
+                   std::string* error);
+  std::vector<UserSummary> listBlockedUsers(int64_t blockerId);
+  bool blocksEitherDirection(const std::string& userA,
+                             const std::string& userB);
 
   bool savePrivateMessage(const std::string& sender,
                           const std::string& receiver,

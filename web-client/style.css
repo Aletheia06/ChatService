@@ -237,6 +237,13 @@ input:focus {
   gap: 4px;
 }
 
+.friend-tool-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
 .compact-button {
   min-height: 30px;
   padding: 4px 8px;
@@ -248,6 +255,10 @@ input:focus {
   min-height: 0;
   flex-direction: column;
   gap: 10px;
+}
+
+.online-section {
+  overflow: auto;
 }
 
 .section-label {
@@ -415,7 +426,7 @@ input:focus {
 
 .user-list-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 6px;
 }
@@ -442,6 +453,20 @@ input:focus {
   border-color: var(--line);
   background: #f1f5f9;
   color: #94a3b8;
+}
+
+.block-user-button {
+  min-height: 34px;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  background: #fff1f2;
+  color: #b91c1c;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.block-user-button:hover:not(:disabled) {
+  background: #ffe4e6;
 }
 
 .wide-button {
