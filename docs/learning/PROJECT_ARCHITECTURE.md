@@ -1,7 +1,7 @@
 # ChatService 项目架构
 
-本文只描述仓库中已经存在的实现。商业化备忘录中尚未完成的 CI 和搜索等功能均标记
-为“规划”，不能据此认为已经可用。
+本文只描述仓库中已经存在的实现。商业化备忘录中尚未完成的搜索功能标记为“规划”，
+不能据此认为已经可用。
 
 ## 1. 运行拓扑
 
@@ -44,6 +44,7 @@ flowchart LR
 | `ws-gateway/` | WebSocket 桥接、上传校验、临时文件与最终文件管理 |
 | `storage/migrations/` | 可阅读的迁移说明；运行时迁移仍由 `ChatStorage::migrate` 执行 |
 | `tests/` | 配置、协议、通话、认证/存储和 TCP 端到端测试 |
+| `.github/workflows/ci.yml` | 独立 Ubuntu C++/CTest、Qt 构建与网关常规测试；不部署或压测 |
 | `deploy/` | systemd、PM2、Nginx 与分阶段部署说明模板 |
 | `tools/`、`stress-test/` | 数据库备份、C++ 压测客户端和 Python 压测矩阵 |
 
@@ -217,6 +218,7 @@ TURN 中继当前明确延期，因此某些 NAT 环境仍可能无法建立媒�
 ## 12. 测试结构
 
 - `config_test.cc`：监听地址、端口和线程配置。
+- `server_metrics_test.cc`：连接/消息累计值、区间速率、平均延迟和快照重置。
 - `protocol_test.cc`：CLI 命令到 JSON 的编码。
 - `call_manager_test.cc`：通话状态与错误路径。
 - `auth_storage_test.cc`：密码/令牌非明文、注册登录、会话、好友、消息、文件和旧库迁移。
@@ -227,6 +229,8 @@ TURN 中继当前明确延期，因此某些 NAT 环境仍可能无法建立媒�
 - `ws-gateway/upload.test.js`：HTTP 上传、鉴权、内部密钥 fail-closed、大小/MIME、
   下载、请求中途断开和失败清理。
 - `ws-gateway/config.test.js`：生产 PM2 配置缺少 32+ 字符共享密钥时拒绝加载。
+- `ws-gateway/runtime-config.test.js`：显式非法数字配置和不一致心跳配置启动失败。
+- `ci_workflow_test.js`：CI 必须覆盖 C++/CTest、Qt 和网关，且不得包含部署、SSH 或压测。
 - `stress-test/stress_test.py`：注册/密码登录、私聊好友配对、房间与协议忠实压力链路；
   `tools/StressClient.cc` 使用测试账号和自有房间完成 C++ 烟雾压测。
 - 两套压测都直接连接 8888/TCP，不经过 WebSocket/HTTP 网关；阶段 1 的结果只能证明

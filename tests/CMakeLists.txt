@@ -24,6 +24,18 @@ target_link_libraries(chat_call_manager_test PRIVATE muduo_base)
 
 add_test(NAME chat_call_manager_test COMMAND chat_call_manager_test)
 
+add_executable(chat_server_metrics_test
+  server_metrics_test.cc
+  ${PROJECT_SOURCE_DIR}/server/ServerMetrics.cc
+)
+target_include_directories(chat_server_metrics_test PRIVATE
+  ${PROJECT_SOURCE_DIR}
+  ${PROJECT_SOURCE_DIR}/muduo
+)
+target_link_libraries(chat_server_metrics_test PRIVATE muduo_base)
+
+add_test(NAME chat_server_metrics_test COMMAND chat_server_metrics_test)
+
 add_executable(chat_auth_storage_test
   auth_storage_test.cc
 )

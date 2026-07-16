@@ -53,9 +53,9 @@
 | 回归测试 | `call_manager_test`, Qt build | 保证旧通话/客户端未破坏 | 42 | 阶段 1 | 是 |
 | 压力测试 | `stress-test/`, `StressClient.cc` | 直接 TCP 协议负载；不代表网关容量 | 43 | 既有；阶段 1 仅烟雾 | 是 |
 | 压测数据准备 | `VirtualUser::connect_and_login`, `establish_private_friendship` | 计时前创建测试账号与好友拓扑 | 43 | 阶段 1 | 是 |
-| 性能指标 | `ServerMetrics.*` | 连接、消息和延迟日志 | 44 | 既有 | 是 |
+| 性能指标 | `ServerMetrics.*`, `server_metrics_test.cc` | 连接、消息和延迟日志 | 44 | 既有，阶段 8 补回归 | 是 |
 | 日志 | `main.cc`, Gateway log | 异步日志和连接事件 | 45 | 既有/阶段 1 | 是 |
-| CMake/链接 | `CMakeLists.txt`, `tests/CMakeLists.txt` | C++17、SQLite、OpenSSL、Muduo | 46 | 阶段 1 | 是 |
+| CMake/CI | `CMakeLists.txt`, `tests/CMakeLists.txt`, `.github/workflows/ci.yml` | C++17、Qt、SQLite、OpenSSL、Muduo、网关 | 46 | 阶段 1 / 阶段 8 | 是 |
 | 部署 | `deploy/`, `config.test.js` | systemd、PM2 密钥门禁、Nginx 暴露边界 | 47 | 阶段 1 模板 | 是，先测试环境 |
 | TLS | 商业化备忘录 | 公网 TCP 加密 | 48 | 规划 | 是 |
 | Origin 校验 | 商业化备忘录 | WebSocket 握手安全 | 49 | 规划 | 是 |

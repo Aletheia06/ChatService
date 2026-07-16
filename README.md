@@ -59,6 +59,12 @@ npm run check
 npm test
 ```
 
+The same bounded build/test surface runs on every push and pull request through
+`.github/workflows/ci.yml`: C++ plus CTest, the Qt client build, and gateway
+checks/tests. CI never deploys, opens SSH connections, or runs pressure tests.
+Runtime variables and fail-closed rules are summarized in
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
 With an isolated server and gateway already running, exercise the mandatory
 HTTP path explicitly rather than relying on the optional TCP-only fallback:
 

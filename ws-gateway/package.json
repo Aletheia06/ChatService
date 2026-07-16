@@ -15,5 +15,8 @@
   "dependencies": {
     "busboy": "^1.6.0",
     "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "yaml": "^2.9.0"
   }
 }

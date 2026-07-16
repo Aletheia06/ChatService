@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp:
+    name: C++ build and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install C++ dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes build-essential cmake ninja-build libboost-dev libsqlite3-dev libssl-dev
+      - name: Configure C++
+        run: cmake -S . -B build -DCHATSERVICE_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release -G Ninja
+      - name: Build C++
+        run: cmake --build build --parallel 2
+      - name: Run protocol, database, and unit tests
+        run: ctest --test-dir build --output-on-failure
+
+  qt:
+    name: Qt client build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Qt dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes cmake ninja-build qt6-base-dev
+      - name: Configure Qt client
+        run: cmake -S qt-client -B build-qt-client -DCMAKE_BUILD_TYPE=Release -G Ninja
+      - name: Build Qt client and TLS probe
+        run: cmake --build build-qt-client --parallel 2
+
+  gateway:
+    name: Gateway checks and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ws-gateway/package-lock.json
+      - name: Install gateway dependencies
+        working-directory: ws-gateway
+        run: npm ci
+      - name: Check CI scope policy
+        run: node --test tests/ci_workflow_test.js
+      - name: Check gateway syntax
+        working-directory: ws-gateway
+        run: npm run check
+      - name: Run gateway tests
+        working-directory: ws-gateway
+        run: npm test
