@@ -36,6 +36,14 @@ struct UserSummary
   std::string status;
 };
 
+struct SessionRecord
+{
+  std::string sessionId;
+  int64_t createdAt;
+  int64_t lastSeenAt;
+  int64_t expiresAt;
+};
+
 struct FriendRequest
 {
   int64_t id;
@@ -103,6 +111,19 @@ class ChatStorage
                        int64_t now,
                        User* user);
   bool revokeSession(const std::string& tokenHash, int64_t timestamp);
+  std::vector<SessionRecord> listActiveSessions(int64_t userId,
+                                                int64_t now);
+  bool revokeSessionForUser(int64_t userId,
+                            const std::string& sessionId,
+                            int64_t timestamp);
+  bool revokeOtherSessions(int64_t userId,
+                           const std::string& currentTokenHash,
+                           int64_t timestamp);
+  bool updatePasswordAndRevokeOtherSessions(
+      int64_t userId,
+      const std::string& passwordHash,
+      const std::string& currentTokenHash,
+      int64_t timestamp);
 
   std::vector<UserSummary> searchUsers(int64_t requesterId,
                                        const std::string& query,

@@ -54,6 +54,25 @@ void ChatSession::handleRequest(const JsonObject& request)
   {
     server_->logout(shared_from_this(), true);
   }
+  else if (type == "list_sessions")
+  {
+    server_->sendSessions(shared_from_this());
+  }
+  else if (type == "revoke_session")
+  {
+    server_->revokeSession(shared_from_this(),
+                           fieldOrEmpty(request, "session_id"));
+  }
+  else if (type == "revoke_other_sessions")
+  {
+    server_->revokeOtherSessions(shared_from_this());
+  }
+  else if (type == "change_password")
+  {
+    server_->changePassword(shared_from_this(),
+                            fieldOrEmpty(request, "old_password"),
+                            fieldOrEmpty(request, "new_password"));
+  }
   else if (type == "users")
   {
     server_->sendOnlineUsers(shared_from_this());

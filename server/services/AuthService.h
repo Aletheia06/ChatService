@@ -15,6 +15,15 @@ struct AuthResult
   int64_t expiresAt;
 };
 
+struct SessionInfo
+{
+  std::string sessionId;
+  int64_t createdAt;
+  int64_t lastSeenAt;
+  int64_t expiresAt;
+  bool current;
+};
+
 class AuthService
 {
  public:
@@ -40,6 +49,20 @@ class AuthService
                     User* user,
                     std::string* error);
   bool logout(const std::string& token);
+  std::vector<SessionInfo> listSessions(const std::string& username,
+                                        const std::string& currentToken,
+                                        std::string* error);
+  bool revokeSession(const std::string& username,
+                     const std::string& sessionId,
+                     std::string* error);
+  bool revokeOtherSessions(const std::string& username,
+                           const std::string& currentToken,
+                           std::string* error);
+  bool changePassword(const std::string& username,
+                      const std::string& currentToken,
+                      const std::string& oldPassword,
+                      const std::string& newPassword,
+                      std::string* error);
 
  private:
   ChatStorage* storage_;

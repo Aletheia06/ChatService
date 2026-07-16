@@ -12,6 +12,7 @@
 
 #include "muduo/net/TcpServer.h"
 
+#include <mutex>
 #include <string>
 
 namespace chatservice
@@ -37,6 +38,13 @@ class ChatServer
                     const std::string& token,
                     bool validationOnly);
   void logout(const ChatSessionPtr& session, bool notifyClient);
+  void sendSessions(const ChatSessionPtr& session);
+  void revokeSession(const ChatSessionPtr& session,
+                     const std::string& sessionId);
+  void revokeOtherSessions(const ChatSessionPtr& session);
+  void changePassword(const ChatSessionPtr& session,
+                      const std::string& oldPassword,
+                      const std::string& newPassword);
   void sendOnlineUsers(const ChatSessionPtr& session);
   void sendFriends(const ChatSessionPtr& session);
   void searchUsers(const ChatSessionPtr& session, const std::string& query);
@@ -85,6 +93,13 @@ class ChatServer
                                 const User& user,
                                 const std::string& token,
                                 std::string* error);
+  void clearAuthenticatedSessionLocked(const ChatSessionPtr& session);
+  void disconnectSessionIdLocked(const std::string& username,
+                                 const std::string& sessionId,
+                                 const std::string& reason);
+  void disconnectOtherSessionsLocked(const std::string& username,
+                                     const std::string& currentSessionId,
+                                     const std::string& reason);
   void notifyFriendPresence(const std::string& username, bool online);
   void sendToUser(const std::string& username, const JsonObject& event);
   int64_t requestLatencyMicros(const JsonObject& request,
@@ -99,6 +114,7 @@ class ChatServer
   ChatStorage storage_;
   AuthService authService_;
   FriendService friendService_;
+  std::mutex authStateMutex_;
   std::string internalSecret_;
   ServerMetrics metrics_;
 };

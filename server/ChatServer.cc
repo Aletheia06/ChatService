@@ -514,6 +514,35 @@ std::string buildFriendRequestsResponse(
   return stream.str();
 }
 
+std::string buildSessionsResponse(const std::vector<SessionInfo>& sessions)
+{
+  std::ostringstream stream;
+  stream << "{\"type\":\"sessions\",\"sessions\":[";
+  for (std::size_t i = 0; i < sessions.size(); ++i)
+  {
+    if (i != 0)
+    {
+      stream << ",";
+    }
+    stream << "{";
+    bool first = true;
+    appendJsonStringField(&stream,
+                          "session_id",
+                          sessions[i].sessionId,
+                          &first);
+    appendJsonIntField(&stream, "created_at", sessions[i].createdAt, &first);
+    appendJsonIntField(&stream,
+                       "last_seen_at",
+                       sessions[i].lastSeenAt,
+                       &first);
+    appendJsonIntField(&stream, "expires_at", sessions[i].expiresAt, &first);
+    appendJsonBoolField(&stream, "current", sessions[i].current, &first);
+    stream << "}";
+  }
+  stream << "]}\n";
+  return stream.str();
+}
+
 std::string buildFileMessageEvent(const std::string& from,
                                   const std::string& target,
                                   const FileRecord& file,
@@ -610,6 +639,7 @@ void ChatServer::login(const ChatSessionPtr& session,
                        const std::string& username,
                        const std::string& password)
 {
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
   if (!session->username().empty())
   {
     session->sendJson(makeErrorResponse("session is already logged in"));
@@ -678,6 +708,7 @@ void ChatServer::authenticate(const ChatSessionPtr& session,
                               const std::string& token,
                               bool validationOnly)
 {
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
   if (!validationOnly && !session->username().empty())
   {
     session->sendJson(makeErrorResponse("session is already logged in"));
@@ -721,6 +752,7 @@ void ChatServer::authenticate(const ChatSessionPtr& session,
 
 void ChatServer::logout(const ChatSessionPtr& session, bool notifyClient)
 {
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
   const std::string username = session->username();
   if (username.empty())
   {
@@ -739,35 +771,7 @@ void ChatServer::logout(const ChatSessionPtr& session, bool notifyClient)
     return;
   }
 
-  bool becameOffline = false;
-  userManager_.logout(username, session->connection(), &becameOffline);
-
-  if (becameOffline)
-  {
-    CallDisconnectEvent callEvent;
-    if (callManager_.removeUser(username, &callEvent))
-    {
-      std::string type = "call_hangup";
-      if (callEvent.disconnectedState == kCallCalling)
-      {
-        type = "call_cancel";
-      }
-      else if (callEvent.disconnectedState == kCallRinging)
-      {
-        type = "call_reject";
-      }
-      sendToUser(callEvent.peer,
-                 makeCallEvent(type,
-                               username,
-                               callEvent.peer,
-                               callEvent.callId,
-                               "peer_disconnected"));
-    }
-    roomManager_.leaveAll(username);
-    notifyFriendPresence(username, false);
-  }
-
-  session->clearAuthentication();
+  clearAuthenticatedSessionLocked(session);
 
   if (notifyClient)
   {
@@ -776,6 +780,126 @@ void ChatServer::logout(const ChatSessionPtr& session, bool notifyClient)
     response["success"] = "true";
     session->sendJson(response);
   }
+}
+
+void ChatServer::sendSessions(const ChatSessionPtr& session)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
+  const std::string username = session->username();
+  if (username.empty())
+  {
+    session->sendJson(makeErrorResponse("login required"));
+    return;
+  }
+
+  std::string error;
+  const std::vector<SessionInfo> sessions = authService_.listSessions(
+      username, session->sessionToken(), &error);
+  if (!error.empty() && sessions.empty())
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+  session->connection()->send(buildSessionsResponse(sessions));
+}
+
+void ChatServer::revokeSession(const ChatSessionPtr& session,
+                               const std::string& sessionId)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
+  const std::string username = session->username();
+  JsonObject response;
+  response["type"] = "revoke_session_result";
+  if (username.empty())
+  {
+    response["success"] = "false";
+    response["message"] = "login required";
+    session->sendJson(response);
+    return;
+  }
+
+  std::string error;
+  if (!authService_.revokeSession(username, sessionId, &error))
+  {
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+
+  response["success"] = "true";
+  response["session_id"] = sessionId;
+  session->sendJson(response);
+  disconnectSessionIdLocked(username, sessionId, "revoked");
+}
+
+void ChatServer::revokeOtherSessions(const ChatSessionPtr& session)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
+  const std::string username = session->username();
+  JsonObject response;
+  response["type"] = "revoke_other_sessions_result";
+  if (username.empty())
+  {
+    response["success"] = "false";
+    response["message"] = "login required";
+    session->sendJson(response);
+    return;
+  }
+
+  const std::string token = session->sessionToken();
+  std::string error;
+  if (!authService_.revokeOtherSessions(username, token, &error))
+  {
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+
+  response["success"] = "true";
+  session->sendJson(response);
+  disconnectOtherSessionsLocked(username,
+                                PasswordHasher::tokenDigest(token),
+                                "revoked_other_sessions");
+}
+
+void ChatServer::changePassword(const ChatSessionPtr& session,
+                                const std::string& oldPassword,
+                                const std::string& newPassword)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
+  const std::string username = session->username();
+  JsonObject response;
+  response["type"] = "change_password_result";
+  if (username.empty())
+  {
+    response["success"] = "false";
+    response["message"] = "login required";
+    session->sendJson(response);
+    return;
+  }
+
+  const std::string token = session->sessionToken();
+  std::string error;
+  if (!authService_.changePassword(username,
+                                   token,
+                                   oldPassword,
+                                   newPassword,
+                                   &error))
+  {
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+
+  response["success"] = "true";
+  response["message"] = "password changed";
+  session->sendJson(response);
+  disconnectOtherSessionsLocked(username,
+                                PasswordHasher::tokenDigest(token),
+                                "password_changed");
 }
 
 void ChatServer::sendOnlineUsers(const ChatSessionPtr& session)
@@ -1709,6 +1833,101 @@ bool ChatServer::bindAuthenticatedSession(const ChatSessionPtr& session,
     notifyFriendPresence(user.username, true);
   }
   return true;
+}
+
+void ChatServer::clearAuthenticatedSessionLocked(
+    const ChatSessionPtr& session)
+{
+  const std::string username = session->username();
+  if (username.empty())
+  {
+    return;
+  }
+
+  bool becameOffline = false;
+  userManager_.logout(username, session->connection(), &becameOffline);
+  if (becameOffline)
+  {
+    CallDisconnectEvent callEvent;
+    if (callManager_.removeUser(username, &callEvent))
+    {
+      std::string type = "call_hangup";
+      if (callEvent.disconnectedState == kCallCalling)
+      {
+        type = "call_cancel";
+      }
+      else if (callEvent.disconnectedState == kCallRinging)
+      {
+        type = "call_reject";
+      }
+      sendToUser(callEvent.peer,
+                 makeCallEvent(type,
+                               username,
+                               callEvent.peer,
+                               callEvent.callId,
+                               "peer_disconnected"));
+    }
+    roomManager_.leaveAll(username);
+    notifyFriendPresence(username, false);
+  }
+  session->clearAuthentication();
+}
+
+void ChatServer::disconnectSessionIdLocked(const std::string& username,
+                                           const std::string& sessionId,
+                                           const std::string& reason)
+{
+  const std::vector<muduo::net::TcpConnectionPtr> connections =
+      userManager_.findAll(username);
+  for (std::size_t i = 0; i < connections.size(); ++i)
+  {
+    const ChatSessionPtr target = sessionFromConnection(connections[i]);
+    if (!target || target->sessionToken().empty() ||
+        !PasswordHasher::constantTimeEquals(
+            PasswordHasher::tokenDigest(target->sessionToken()), sessionId))
+    {
+      continue;
+    }
+
+    JsonObject event;
+    event["type"] = "session_revoked";
+    event["session_id"] = sessionId;
+    event["reason"] = reason;
+    target->sendJson(event);
+    clearAuthenticatedSessionLocked(target);
+    target->connection()->shutdown();
+  }
+}
+
+void ChatServer::disconnectOtherSessionsLocked(
+    const std::string& username,
+    const std::string& currentSessionId,
+    const std::string& reason)
+{
+  const std::vector<muduo::net::TcpConnectionPtr> connections =
+      userManager_.findAll(username);
+  for (std::size_t i = 0; i < connections.size(); ++i)
+  {
+    const ChatSessionPtr target = sessionFromConnection(connections[i]);
+    if (!target || target->sessionToken().empty())
+    {
+      continue;
+    }
+    const std::string sessionId =
+        PasswordHasher::tokenDigest(target->sessionToken());
+    if (PasswordHasher::constantTimeEquals(sessionId, currentSessionId))
+    {
+      continue;
+    }
+
+    JsonObject event;
+    event["type"] = "session_revoked";
+    event["session_id"] = sessionId;
+    event["reason"] = reason;
+    target->sendJson(event);
+    clearAuthenticatedSessionLocked(target);
+    target->connection()->shutdown();
+  }
 }
 
 void ChatServer::notifyFriendPresence(const std::string& username,

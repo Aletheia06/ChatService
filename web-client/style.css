@@ -296,6 +296,84 @@ input:focus {
   color: var(--error-text);
 }
 
+.session-tools {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.58);
+  padding: 8px;
+}
+
+.session-tools summary {
+  color: #334155;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.session-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.session-list {
+  display: grid;
+  gap: 5px;
+  max-height: 150px;
+  overflow: auto;
+  margin-top: 7px;
+}
+
+.session-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 6px;
+}
+
+.session-meta {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.session-meta strong {
+  display: block;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.password-form {
+  display: grid;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.password-form input {
+  min-height: 34px;
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+.mini-status {
+  min-height: 16px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.mini-status.error {
+  color: var(--error-text);
+}
+
 .qt-list {
   flex: 1 1 auto;
   min-height: 0;

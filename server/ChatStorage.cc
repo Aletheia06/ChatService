@@ -592,6 +592,143 @@ bool ChatStorage::revokeSession(const std::string& tokenHash,
   return ok;
 }
 
+std::vector<SessionRecord> ChatStorage::listActiveSessions(int64_t userId,
+                                                           int64_t now)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<SessionRecord> sessions;
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT token_hash, created_at, last_seen_at, expires_at "
+      "FROM sessions WHERE user_id = ? AND revoked_at IS NULL "
+      "AND expires_at > ? ORDER BY created_at DESC, token_hash;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return sessions;
+  }
+  sqlite3_bind_int64(statement, 1, userId);
+  sqlite3_bind_int64(statement, 2, now);
+  while (sqlite3_step(statement) == SQLITE_ROW)
+  {
+    SessionRecord session;
+    session.sessionId = columnText(statement, 0);
+    session.createdAt = sqlite3_column_int64(statement, 1);
+    session.lastSeenAt = sqlite3_column_int64(statement, 2);
+    session.expiresAt = sqlite3_column_int64(statement, 3);
+    sessions.push_back(session);
+  }
+  sqlite3_finalize(statement);
+  return sessions;
+}
+
+bool ChatStorage::revokeSessionForUser(int64_t userId,
+                                       const std::string& sessionId,
+                                       int64_t timestamp)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "UPDATE sessions SET revoked_at = ? WHERE token_hash = ? "
+      "AND user_id = ? AND revoked_at IS NULL AND expires_at > ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, timestamp);
+  bindText(statement, 2, sessionId);
+  sqlite3_bind_int64(statement, 3, userId);
+  sqlite3_bind_int64(statement, 4, timestamp);
+  const bool ok = sqlite3_step(statement) == SQLITE_DONE &&
+                  sqlite3_changes(db_) == 1;
+  sqlite3_finalize(statement);
+  return ok;
+}
+
+bool ChatStorage::revokeOtherSessions(int64_t userId,
+                                      const std::string& currentTokenHash,
+                                      int64_t timestamp)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "UPDATE sessions SET revoked_at = ? WHERE user_id = ? "
+      "AND token_hash <> ? AND revoked_at IS NULL;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, timestamp);
+  sqlite3_bind_int64(statement, 2, userId);
+  bindText(statement, 3, currentTokenHash);
+  const bool ok = sqlite3_step(statement) == SQLITE_DONE;
+  sqlite3_finalize(statement);
+  return ok;
+}
+
+bool ChatStorage::updatePasswordAndRevokeOtherSessions(
+    int64_t userId,
+    const std::string& passwordHash,
+    const std::string& currentTokenHash,
+    int64_t timestamp)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!exec("BEGIN IMMEDIATE;"))
+  {
+    return false;
+  }
+
+  sqlite3_stmt* passwordUpdate = NULL;
+  const char* passwordSql =
+      "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? "
+      "AND EXISTS (SELECT 1 FROM sessions WHERE token_hash = ? "
+      "AND user_id = ? AND revoked_at IS NULL AND expires_at > ?);";
+  if (sqlite3_prepare_v2(db_,
+                        passwordSql,
+                        -1,
+                        &passwordUpdate,
+                        NULL) != SQLITE_OK)
+  {
+    exec("ROLLBACK;");
+    return false;
+  }
+  bindText(passwordUpdate, 1, passwordHash);
+  sqlite3_bind_int64(passwordUpdate, 2, timestamp);
+  sqlite3_bind_int64(passwordUpdate, 3, userId);
+  bindText(passwordUpdate, 4, currentTokenHash);
+  sqlite3_bind_int64(passwordUpdate, 5, userId);
+  sqlite3_bind_int64(passwordUpdate, 6, timestamp);
+  const bool passwordUpdated = sqlite3_step(passwordUpdate) == SQLITE_DONE &&
+                               sqlite3_changes(db_) == 1;
+  sqlite3_finalize(passwordUpdate);
+  if (!passwordUpdated)
+  {
+    exec("ROLLBACK;");
+    return false;
+  }
+
+  sqlite3_stmt* sessionUpdate = NULL;
+  const char* sessionSql =
+      "UPDATE sessions SET revoked_at = ? WHERE user_id = ? "
+      "AND token_hash <> ? AND revoked_at IS NULL;";
+  if (sqlite3_prepare_v2(db_, sessionSql, -1, &sessionUpdate, NULL) !=
+      SQLITE_OK)
+  {
+    exec("ROLLBACK;");
+    return false;
+  }
+  sqlite3_bind_int64(sessionUpdate, 1, timestamp);
+  sqlite3_bind_int64(sessionUpdate, 2, userId);
+  bindText(sessionUpdate, 3, currentTokenHash);
+  const bool sessionsUpdated = sqlite3_step(sessionUpdate) == SQLITE_DONE;
+  sqlite3_finalize(sessionUpdate);
+  if (!sessionsUpdated || !exec("COMMIT;"))
+  {
+    exec("ROLLBACK;");
+    return false;
+  }
+  return true;
+}
+
 std::vector<UserSummary> ChatStorage::searchUsers(int64_t requesterId,
                                                   const std::string& query,
                                                   int limit)

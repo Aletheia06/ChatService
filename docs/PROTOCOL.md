@@ -19,6 +19,11 @@ WebSocket gateway preserves the same message object without the newline.
 - Browser WebSocket upgrades require an exact `Origin` listed in the
   comma-separated `WS_ALLOWED_ORIGINS` environment variable. Missing origins,
   wildcards, paths, and prefix/suffix lookalikes are rejected before upgrade.
+- The gateway sends WebSocket ping frames every `WS_HEARTBEAT_INTERVAL_MS`
+  (default 30000). A peer that has not answered within
+  `WS_HEARTBEAT_TIMEOUT_MS` (default 60000) is terminated, which also releases
+  its paired backend TCP connection. Browser abnormal close and backend-first
+  close release the other side of the bridge as well.
 
 TLS and Origin checks do not change any JSON request or response fields.
 
@@ -38,6 +43,25 @@ disconnect removes only the live connection and keeps the token reusable;
 explicit `logout` revokes the current token. If persistence cannot record the
 revocation, the server returns `error` and intentionally keeps the connection
 authenticated; it never reports logout success while the token remains valid.
+
+### Session and password management
+
+- `list_sessions` -> `sessions`
+- `revoke_session` (`session_id`) -> `revoke_session_result`
+- `revoke_other_sessions` -> `revoke_other_sessions_result`
+- `change_password` (`old_password`, `new_password`) ->
+  `change_password_result`
+- `session_revoked` is sent to a live connection before the server closes it.
+
+Each active session contains `session_id`, `created_at`, `last_seen_at`,
+`expires_at`, and boolean `current`. `session_id` is the existing 64-character
+token digest: it is an opaque management identifier, is scoped to the
+authenticated account, and cannot be used in place of the raw bearer token.
+The database continues to store only token digests.
+
+Changing a password verifies the old password first and keeps PBKDF2 parameters
+unchanged. Updating the password and revoking every other session are one SQLite
+transaction; failure rolls both changes back. The current token remains valid.
 
 ## Friends And Presence
 

@@ -220,12 +220,24 @@ function rejectUpgrade(socket, statusCode, statusText) {
 }
 
 function createGateway(runtimeConfig = config) {
+  const heartbeatIntervalMs =
+    runtimeConfig.websocket.heartbeatIntervalMs || 30 * 1000;
+  const heartbeatTimeoutMs =
+    runtimeConfig.websocket.heartbeatTimeoutMs || 60 * 1000;
+  let heartbeatTimer = null;
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: runtimeConfig.websocket.maxPayloadBytes
   });
 
-  wss.on('connection', (ws, request) => attachBridge(ws, request, runtimeConfig));
+  wss.on('connection', (ws, request) => {
+    ws.lastPongAt = Date.now();
+    ws.heartbeatPeer = request.socket.remoteAddress || 'unknown';
+    ws.on('pong', () => {
+      ws.lastPongAt = Date.now();
+    });
+    attachBridge(ws, request, runtimeConfig);
+  });
 
   const server = http.createServer((request, response) => {
     handleHttpRequest(request, response, runtimeConfig).catch((error) => {
@@ -292,12 +304,32 @@ function createGateway(runtimeConfig = config) {
         console.log(
           `[${timestamp()}] Uploads stored in ${runtimeConfig.http.uploadDir} (limit ${runtimeConfig.http.maxUploadBytes} bytes)`
         );
+        heartbeatTimer = setInterval(() => {
+          const now = Date.now();
+          for (const client of wss.clients) {
+            if (now - client.lastPongAt > heartbeatTimeoutMs) {
+              console.warn(`[${timestamp()}] WebSocket heartbeat timeout ${JSON.stringify({
+                peer: client.heartbeatPeer
+              })}`);
+              client.terminate();
+              continue;
+            }
+            if (client.readyState === WebSocket.OPEN) {
+              client.ping();
+            }
+          }
+        }, heartbeatIntervalMs);
+        heartbeatTimer.unref();
         resolve(address);
       });
     });
   }
 
   function close() {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
     for (const client of wss.clients) {
       client.terminate();
     }

@@ -5,12 +5,23 @@
 
 #include <ctime>
 
+#include <algorithm>
+#include <cctype>
+
 namespace chatservice
 {
 namespace
 {
 
 const int64_t kSessionLifetimeSeconds = 30LL * 24LL * 60LL * 60LL;
+
+bool isTokenDigest(const std::string& value)
+{
+  return value.size() == 64 &&
+      std::all_of(value.begin(), value.end(), [](unsigned char character) {
+        return std::isxdigit(character) != 0;
+      });
+}
 
 }  // namespace
 
@@ -136,6 +147,115 @@ bool AuthService::logout(const std::string& token)
   }
   return storage_->revokeSession(PasswordHasher::tokenDigest(token),
                                  static_cast<int64_t>(time(NULL)));
+}
+
+std::vector<SessionInfo> AuthService::listSessions(
+    const std::string& username,
+    const std::string& currentToken,
+    std::string* error)
+{
+  std::vector<SessionInfo> sessions;
+  User user;
+  if (!authenticate(currentToken, &user, error) || user.username != username)
+  {
+    *error = "current session does not belong to this user";
+    return sessions;
+  }
+
+  const std::string currentSessionId =
+      PasswordHasher::tokenDigest(currentToken);
+  const std::vector<SessionRecord> records = storage_->listActiveSessions(
+      user.id, static_cast<int64_t>(time(NULL)));
+  for (std::size_t i = 0; i < records.size(); ++i)
+  {
+    SessionInfo session;
+    session.sessionId = records[i].sessionId;
+    session.createdAt = records[i].createdAt;
+    session.lastSeenAt = records[i].lastSeenAt;
+    session.expiresAt = records[i].expiresAt;
+    session.current = PasswordHasher::constantTimeEquals(
+        records[i].sessionId, currentSessionId);
+    sessions.push_back(session);
+  }
+  return sessions;
+}
+
+bool AuthService::revokeSession(const std::string& username,
+                                const std::string& sessionId,
+                                std::string* error)
+{
+  User user;
+  if (!isTokenDigest(sessionId) ||
+      !storage_->findUserByUsername(username, &user) ||
+      !storage_->revokeSessionForUser(user.id,
+                                      sessionId,
+                                      static_cast<int64_t>(time(NULL))))
+  {
+    *error = "active session was not found";
+    return false;
+  }
+  return true;
+}
+
+bool AuthService::revokeOtherSessions(const std::string& username,
+                                      const std::string& currentToken,
+                                      std::string* error)
+{
+  User user;
+  if (!authenticate(currentToken, &user, error) || user.username != username)
+  {
+    *error = "current session does not belong to this user";
+    return false;
+  }
+  if (!storage_->revokeOtherSessions(user.id,
+                                     PasswordHasher::tokenDigest(currentToken),
+                                     static_cast<int64_t>(time(NULL))))
+  {
+    *error = "failed to revoke other sessions";
+    return false;
+  }
+  return true;
+}
+
+bool AuthService::changePassword(const std::string& username,
+                                 const std::string& currentToken,
+                                 const std::string& oldPassword,
+                                 const std::string& newPassword,
+                                 std::string* error)
+{
+  User user;
+  if (!authenticate(currentToken, &user, error) || user.username != username)
+  {
+    *error = "current session does not belong to this user";
+    return false;
+  }
+  if (!PasswordHasher::verifyPassword(oldPassword, user.passwordHash))
+  {
+    *error = "current password is incorrect";
+    return false;
+  }
+  if (newPassword.size() < 8 || newPassword.size() > 128)
+  {
+    *error = "new password must be between 8 and 128 characters";
+    return false;
+  }
+
+  std::string passwordHash;
+  if (!PasswordHasher::hashPassword(newPassword, &passwordHash))
+  {
+    *error = "password hashing failed";
+    return false;
+  }
+  if (!storage_->updatePasswordAndRevokeOtherSessions(
+          user.id,
+          passwordHash,
+          PasswordHasher::tokenDigest(currentToken),
+          static_cast<int64_t>(time(NULL))))
+  {
+    *error = "failed to update password";
+    return false;
+  }
+  return true;
 }
 
 }  // namespace chatservice

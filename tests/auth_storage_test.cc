@@ -203,6 +203,148 @@ int main()
     return 31;
   }
 
+  chatservice::AuthResult currentSession;
+  chatservice::AuthResult otherSession;
+  if (!auth.login("alice", "correct horse", &currentSession, &error) ||
+      !auth.login("alice", "correct horse", &otherSession, &error))
+  {
+    return 32;
+  }
+  std::vector<chatservice::SessionInfo> sessions =
+      auth.listSessions("alice", currentSession.token, &error);
+  if (sessions.size() != 2)
+  {
+    return 33;
+  }
+  std::string otherSessionId;
+  for (std::size_t i = 0; i < sessions.size(); ++i)
+  {
+    if (sessions[i].current)
+    {
+      if (sessions[i].sessionId.size() != 64)
+      {
+        return 34;
+      }
+    }
+    else
+    {
+      otherSessionId = sessions[i].sessionId;
+    }
+  }
+  if (otherSessionId.empty() ||
+      !auth.revokeSession("alice", otherSessionId, &error) ||
+      auth.authenticate(otherSession.token, &restored, &error) ||
+      !auth.authenticate(currentSession.token, &restored, &error))
+  {
+    return 35;
+  }
+
+  chatservice::AuthResult bobSession;
+  if (!auth.login("bob", "battery staple", &bobSession, &error))
+  {
+    return 36;
+  }
+  const std::vector<chatservice::SessionInfo> bobSessions =
+      auth.listSessions("bob", bobSession.token, &error);
+  if (bobSessions.size() != 1 ||
+      auth.revokeSession("alice", bobSessions[0].sessionId, &error) ||
+      !auth.authenticate(bobSession.token, &restored, &error))
+  {
+    return 37;
+  }
+
+  chatservice::AuthResult otherToRevoke;
+  if (!auth.login("alice", "correct horse", &otherToRevoke, &error) ||
+      !auth.revokeOtherSessions("alice", currentSession.token, &error) ||
+      auth.authenticate(otherToRevoke.token, &restored, &error) ||
+      !auth.authenticate(currentSession.token, &restored, &error))
+  {
+    return 38;
+  }
+
+  chatservice::AuthResult passwordOther;
+  if (!auth.login("alice", "correct horse", &passwordOther, &error) ||
+      auth.changePassword("alice",
+                          currentSession.token,
+                          "wrong password",
+                          "new correct horse",
+                          &error) ||
+      !auth.authenticate(passwordOther.token, &restored, &error))
+  {
+    return 39;
+  }
+
+  sqlite3* passwordFailureDb = NULL;
+  if (sqlite3_open(path.c_str(), &passwordFailureDb) != SQLITE_OK ||
+      sqlite3_exec(passwordFailureDb,
+                   "CREATE TRIGGER fail_password_session_revoke "
+                   "BEFORE UPDATE OF revoked_at ON sessions "
+                   "BEGIN SELECT RAISE(ABORT, 'forced password failure'); END;",
+                   NULL,
+                   NULL,
+                   NULL) != SQLITE_OK)
+  {
+    if (passwordFailureDb != NULL)
+    {
+      sqlite3_close(passwordFailureDb);
+    }
+    return 42;
+  }
+  sqlite3_close(passwordFailureDb);
+  if (auth.changePassword("alice",
+                          currentSession.token,
+                          "correct horse",
+                          "new correct horse",
+                          &error))
+  {
+    return 43;
+  }
+  passwordFailureDb = NULL;
+  if (sqlite3_open(path.c_str(), &passwordFailureDb) != SQLITE_OK ||
+      sqlite3_exec(passwordFailureDb,
+                   "DROP TRIGGER fail_password_session_revoke;",
+                   NULL,
+                   NULL,
+                   NULL) != SQLITE_OK)
+  {
+    if (passwordFailureDb != NULL)
+    {
+      sqlite3_close(passwordFailureDb);
+    }
+    return 44;
+  }
+  sqlite3_close(passwordFailureDb);
+  chatservice::User passwordCheck;
+  if (!auth.verifyCredentials("alice",
+                              "correct horse",
+                              &passwordCheck,
+                              &error) ||
+      auth.verifyCredentials("alice",
+                             "new correct horse",
+                             &passwordCheck,
+                             &error) ||
+      !auth.authenticate(passwordOther.token, &restored, &error))
+  {
+    return 45;
+  }
+  if (!auth.changePassword("alice",
+                           currentSession.token,
+                           "correct horse",
+                           "new correct horse",
+                           &error) ||
+      !auth.authenticate(currentSession.token, &restored, &error) ||
+      auth.authenticate(passwordOther.token, &restored, &error))
+  {
+    return 40;
+  }
+  chatservice::AuthResult oldPasswordLogin;
+  chatservice::AuthResult newPasswordLogin;
+  if (auth.login("alice", "correct horse", &oldPasswordLogin, &error) ||
+      !auth.login("alice", "new correct horse", &newPasswordLogin, &error))
+  {
+    return 41;
+  }
+
   chatservice::FileRecord file;
   file.fileId = "11111111-1111-4111-8111-111111111111";
   file.userId = alice.id;

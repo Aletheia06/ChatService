@@ -49,6 +49,7 @@ const state = {
   users: new Set(),
   friendPresence: new Map(),
   friendRequests: [],
+  sessions: [],
   rooms: new Set(),
   conversations: new Map(),
   pendingRoomAction: null,
@@ -80,6 +81,14 @@ const elements = {
   currentUserLabel: document.getElementById('currentUserLabel'),
   connectionStatus: document.getElementById('connectionStatus'),
   logoutButton: document.getElementById('logoutButton'),
+  refreshSessionsButton: document.getElementById('refreshSessionsButton'),
+  revokeOtherSessionsButton: document.getElementById('revokeOtherSessionsButton'),
+  sessionsList: document.getElementById('sessionsList'),
+  changePasswordForm: document.getElementById('changePasswordForm'),
+  oldPasswordInput: document.getElementById('oldPasswordInput'),
+  newPasswordInput: document.getElementById('newPasswordInput'),
+  changePasswordButton: document.getElementById('changePasswordButton'),
+  sessionStatus: document.getElementById('sessionStatus'),
   usersList: document.getElementById('usersList'),
   refreshUsersButton: document.getElementById('refreshUsersButton'),
   friendSearchInput: document.getElementById('friendSearchInput'),
@@ -158,6 +167,11 @@ function setConnectionStatus(text, mode) {
 function setActionStatus(text, isError = false) {
   elements.actionStatus.textContent = text;
   elements.actionStatus.classList.toggle('error', isError);
+}
+
+function setSessionStatus(text, isError = false) {
+  elements.sessionStatus.textContent = text;
+  elements.sessionStatus.classList.toggle('error', isError);
 }
 
 function setLoginEnabled(enabled) {
@@ -248,6 +262,9 @@ function setMainControls() {
   elements.fileInput.disabled = !canUpload;
   elements.uploadButton.disabled = !canUpload;
   elements.refreshUsersButton.disabled = !state.loggedIn;
+  elements.refreshSessionsButton.disabled = !state.loggedIn;
+  elements.revokeOtherSessionsButton.disabled = !state.loggedIn;
+  elements.changePasswordButton.disabled = !state.loggedIn;
   elements.createRoomButton.disabled = !state.loggedIn;
   elements.joinRoomButton.disabled = !state.loggedIn;
   elements.leaveRoomButton.disabled =
@@ -277,6 +294,41 @@ function renderList(container, items, getText, type) {
     }
     item.addEventListener('click', () => selectConversation(type, value));
     container.appendChild(item);
+  }
+}
+
+function renderSessions() {
+  elements.sessionsList.innerHTML = '';
+  if (state.sessions.length === 0) {
+    elements.sessionsList.textContent = 'No active sessions.';
+    return;
+  }
+
+  for (const session of state.sessions) {
+    const row = document.createElement('div');
+    row.className = 'session-row';
+    const meta = document.createElement('div');
+    meta.className = 'session-meta';
+    const title = document.createElement('strong');
+    const suffix = String(session.session_id || '').slice(-8);
+    title.textContent = session.current ? `Current · ${suffix}` : `Session · ${suffix}`;
+    const activity = document.createElement('span');
+    activity.textContent = `Created ${formatTime(session.created_at)} · Seen ${formatTime(session.last_seen_at)}`;
+    meta.append(title, activity);
+
+    const revoke = document.createElement('button');
+    revoke.type = 'button';
+    revoke.className = 'secondary-button compact-button';
+    revoke.textContent = session.current ? 'Revoke' : 'Remove';
+    revoke.addEventListener('click', () => {
+      if (session.current && !window.confirm('Revoke this session and sign out?')) {
+        return;
+      }
+      setSessionStatus('Revoking session...');
+      sendMessage('revoke_session', { session_id: session.session_id });
+    });
+    row.append(meta, revoke);
+    elements.sessionsList.appendChild(row);
   }
 }
 
@@ -1116,6 +1168,7 @@ function showMainWindow(username, token = '') {
   setMainControls();
   sendMessage('friends');
   sendMessage('friend_requests');
+  sendMessage('list_sessions');
 }
 
 function handleLoginOrMainError(message) {
@@ -1160,6 +1213,56 @@ function handleServerMessage(message) {
 
   if (type === SERVER_TYPES.LOGOUT_RESULT) {
     finishLogout();
+    return;
+  }
+
+  if (type === SERVER_TYPES.SESSIONS) {
+    state.sessions = Array.isArray(message.sessions) ? message.sessions : [];
+    renderSessions();
+    setSessionStatus(`${state.sessions.length} active session(s).`);
+    return;
+  }
+
+  if (type === SERVER_TYPES.REVOKE_SESSION_RESULT) {
+    if (message.success !== 'true') {
+      setSessionStatus(message.message || 'Could not revoke session.', true);
+      return;
+    }
+    setSessionStatus('Session revoked.');
+    const revoked = state.sessions.find(
+      (session) => session.session_id === message.session_id
+    );
+    if (!revoked || !revoked.current) {
+      sendMessage('list_sessions');
+    }
+    return;
+  }
+
+  if (type === SERVER_TYPES.REVOKE_OTHER_SESSIONS_RESULT) {
+    if (message.success !== 'true') {
+      setSessionStatus(message.message || 'Could not revoke other sessions.', true);
+      return;
+    }
+    setSessionStatus('Other sessions revoked.');
+    sendMessage('list_sessions');
+    return;
+  }
+
+  if (type === SERVER_TYPES.CHANGE_PASSWORD_RESULT) {
+    if (message.success !== 'true') {
+      setSessionStatus(message.message || 'Could not change password.', true);
+      return;
+    }
+    elements.oldPasswordInput.value = '';
+    elements.newPasswordInput.value = '';
+    setSessionStatus('Password changed; other sessions were revoked.');
+    sendMessage('list_sessions');
+    return;
+  }
+
+  if (type === SERVER_TYPES.SESSION_REVOKED) {
+    setSessionStatus('This session was revoked. Signing out...', true);
+    finishLogout('This session was revoked.');
     return;
   }
 
@@ -1563,13 +1666,18 @@ async function uploadCurrentFile() {
   }
 }
 
-function finishLogout() {
+function finishLogout(message = 'Logged out.') {
   state.loggedIn = false;
   state.username = '';
   state.token = '';
   state.users.clear();
   state.friendPresence.clear();
   state.friendRequests = [];
+  state.sessions = [];
+  renderSessions();
+  elements.oldPasswordInput.value = '';
+  elements.newPasswordInput.value = '';
+  setSessionStatus('');
   window.sessionStorage.removeItem('chatservice_token');
   if (state.ws) {
     state.ws.close(1000, 'Logged out');
@@ -1578,7 +1686,7 @@ function finishLogout() {
   elements.mainView.hidden = true;
   elements.loginView.hidden = false;
   setLoginEnabled(true);
-  setLoginStatus('Logged out.');
+  setLoginStatus(message);
   setConnectionStatus('Disconnected', 'disconnected');
 }
 
@@ -1588,6 +1696,31 @@ function logoutCurrentUser() {
   } else {
     finishLogout();
   }
+}
+
+function refreshSessions() {
+  setSessionStatus('Refreshing sessions...');
+  sendMessage('list_sessions');
+}
+
+function revokeOtherSessions() {
+  setSessionStatus('Revoking other sessions...');
+  sendMessage('revoke_other_sessions');
+}
+
+function changePassword(event) {
+  event.preventDefault();
+  const oldPassword = elements.oldPasswordInput.value;
+  const newPassword = elements.newPasswordInput.value;
+  if (oldPassword.length < 8 || newPassword.length < 8) {
+    setSessionStatus('Both passwords must contain at least 8 characters.', true);
+    return;
+  }
+  setSessionStatus('Changing password...');
+  sendMessage('change_password', {
+    old_password: oldPassword,
+    new_password: newPassword
+  });
 }
 
 function searchFriends() {
@@ -1658,6 +1791,9 @@ elements.loginForm.addEventListener('submit', handleLoginSubmit);
 elements.registerButton.addEventListener('click', handleRegisterClick);
 elements.advancedButton.addEventListener('click', toggleAdvancedSettings);
 elements.logoutButton.addEventListener('click', logoutCurrentUser);
+elements.refreshSessionsButton.addEventListener('click', refreshSessions);
+elements.revokeOtherSessionsButton.addEventListener('click', revokeOtherSessions);
+elements.changePasswordForm.addEventListener('submit', changePassword);
 elements.refreshUsersButton.addEventListener('click', () => {
   setActionStatus('Refreshing friends...');
   sendMessage('friends');
