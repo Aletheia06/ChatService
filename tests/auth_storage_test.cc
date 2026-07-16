@@ -357,10 +357,32 @@ int main()
   file.checksum =
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   file.createdAt = 124;
+  chatservice::User charlie;
+  if (!auth.registerUser("charlie",
+                         "Charlie",
+                         "charlie password",
+                         &charlie,
+                         &error))
+  {
+    return 63;
+  }
+  chatservice::FileRecord accessibleFile;
   if (!storage.saveFile(file, &error) ||
+      storage.findAccessibleFile("alice", file.fileId, &accessibleFile))
+  {
+    return 64;
+  }
+  if (
       !storage.savePrivateFileMessage("alice", "bob", file.fileId, 125))
   {
     return 12;
+  }
+  if (!storage.findAccessibleFile("alice", file.fileId, &accessibleFile) ||
+      accessibleFile.storedFilename != file.storedFilename ||
+      !storage.findAccessibleFile("bob", file.fileId, &accessibleFile) ||
+      storage.findAccessibleFile("charlie", file.fileId, &accessibleFile))
+  {
+    return 65;
   }
   const std::vector<chatservice::Message> fileHistory =
       storage.loadPrivateHistory("alice", "bob", 50, 0);
@@ -374,7 +396,9 @@ int main()
   chatservice::UserSummary blockedUser;
   if (!friends.blockUser(alice.id, "bob", &blockedUser, &error) ||
       blockedUser.username != "bob" ||
-      friends.areFriends("alice", "bob"))
+      friends.areFriends("alice", "bob") ||
+      storage.findAccessibleFile("alice", file.fileId, &accessibleFile) ||
+      storage.findAccessibleFile("bob", file.fileId, &accessibleFile))
   {
     return 46;
   }
@@ -427,6 +451,17 @@ int main()
       !friends.areFriends("alice", "bob"))
   {
     return 52;
+  }
+  if (!storage.findAccessibleFile("alice", file.fileId, &accessibleFile) ||
+      !storage.findAccessibleFile("bob", file.fileId, &accessibleFile))
+  {
+    return 66;
+  }
+  if (!friends.removeFriend(alice.id, "bob", &error) ||
+      storage.findAccessibleFile("alice", file.fileId, &accessibleFile) ||
+      storage.findAccessibleFile("bob", file.fileId, &accessibleFile))
+  {
+    return 67;
   }
 
   const std::string blockPersistencePath =

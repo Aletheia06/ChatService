@@ -68,6 +68,8 @@ test('authenticated uploads enforce access, limits, and cleanup', async () => {
   const uploadDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'chatservice-upload-'));
   const token = 'a'.repeat(64);
   const internalSecret = 'phase-01-internal-secret-for-tests';
+  const registeredFiles = new Map();
+  const accessibleFiles = new Set();
 
   const backend = net.createServer((socket) => {
     socket.setEncoding('utf8');
@@ -84,10 +86,25 @@ test('authenticated uploads enforce access, limits, and cleanup', async () => {
         socket.write('{"type":"session_valid","username":"alice","user_id":"1"}\n');
       } else if (request.type === 'register_file' &&
                  request.internal_secret === internalSecret) {
+        registeredFiles.set(request.file_id, request);
         socket.write(`${JSON.stringify({
           ...request,
           type: 'file_metadata',
           success: 'true'
+        })}\n`);
+      } else if (request.type === 'authorize_file_download' &&
+                 request.internal_secret === internalSecret &&
+                 request.token === token &&
+                 accessibleFiles.has(request.file_id)) {
+        const file = registeredFiles.get(request.file_id);
+        socket.write(`${JSON.stringify({
+          type: 'file_download_authorized',
+          success: 'true',
+          file_id: file.file_id,
+          stored_filename: file.stored_filename,
+          original_filename: file.original_filename,
+          mime_type: file.mime_type,
+          size: file.size
         })}\n`);
       } else {
         socket.write('{"type":"error","message":"rejected"}\n');
@@ -107,7 +124,8 @@ test('authenticated uploads enforce access, limits, and cleanup', async () => {
       publicUploadBase: '/uploads',
       maxUploadBytes: 16,
       backendTimeoutMs: 2000,
-      corsOrigin: '*'
+      corsOrigin: '*',
+      downloadUrlTtlSeconds: 60
     }
   };
   await ensureUploadDirectory(config);
@@ -133,9 +151,50 @@ test('authenticated uploads enforce access, limits, and cleanup', async () => {
     assert.equal(metadata.mime_type, 'image/png');
     assert.match(metadata.file_id, /^[0-9a-f-]{36}$/);
 
-    const downloadResponse = await fetch(`http://127.0.0.1:${gatewayPort}${metadata.url}`);
+    const unsignedDownload = await fetch(
+      `http://127.0.0.1:${gatewayPort}${metadata.url}`
+    );
+    assert.equal(unsignedDownload.status, 403);
+
+    const prematureGrant = await fetch(
+      `http://127.0.0.1:${gatewayPort}/api/files/${metadata.file_id}/download-url`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }
+    );
+    assert.equal(prematureGrant.status, 403);
+
+    accessibleFiles.add(metadata.file_id);
+    const grantResponse = await fetch(
+      `http://127.0.0.1:${gatewayPort}/api/files/${metadata.file_id}/download-url`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }
+    );
+    const grant = await grantResponse.json();
+    assert.equal(grantResponse.status, 200, JSON.stringify(grant));
+    assert.equal(grant.file_id, metadata.file_id);
+    assert.equal(grant.url.includes(token), false);
+    const downloadResponse = await fetch(`http://127.0.0.1:${gatewayPort}${grant.url}`);
     assert.equal(downloadResponse.status, 200);
+    assert.equal(downloadResponse.headers.get('cache-control'), 'no-store');
     assert.deepEqual(Buffer.from(await downloadResponse.arrayBuffer()), Buffer.from([1, 2, 3, 4]));
+
+    const tamperedUrl = new URL(grant.url, `http://127.0.0.1:${gatewayPort}`);
+    tamperedUrl.searchParams.set('signature', '0'.repeat(64));
+    const tamperedDownload = await fetch(tamperedUrl);
+    assert.equal(tamperedDownload.status, 403);
+
+    const deniedGrant = await fetch(
+      `http://127.0.0.1:${gatewayPort}/api/files/${metadata.file_id}/download-url`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${'b'.repeat(64)}` }
+      }
+    );
+    assert.equal(deniedGrant.status, 403);
 
     const textForm = new FormData();
     textForm.append('file', new Blob(['hello file'], {
@@ -150,7 +209,19 @@ test('authenticated uploads enforce access, limits, and cleanup', async () => {
     });
     assert.equal(textUploadResponse.status, 201);
     const textMetadata = await textUploadResponse.json();
-    const textDownload = await fetch(`http://127.0.0.1:${gatewayPort}${textMetadata.url}`);
+    accessibleFiles.add(textMetadata.file_id);
+    const textGrantResponse = await fetch(
+      `http://127.0.0.1:${gatewayPort}/api/files/${textMetadata.file_id}/download-url`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }
+    );
+    const textGrant = await textGrantResponse.json();
+    assert.equal(textGrantResponse.status, 200, JSON.stringify(textGrant));
+    const textDownload = await fetch(
+      `http://127.0.0.1:${gatewayPort}${textGrant.url}`
+    );
     assert.equal(await textDownload.text(), 'hello file');
 
     const rejectedForm = new FormData();

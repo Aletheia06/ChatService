@@ -6,6 +6,10 @@ const net = require('node:net');
 const path = require('node:path');
 
 const Busboy = require('busboy');
+const {
+  createSignedDownloadPath,
+  verifySignedDownload
+} = require('./download-auth');
 
 const MIME_EXTENSIONS = new Map([
   ['image/jpeg', '.jpg'],
@@ -328,11 +332,76 @@ async function handleUpload(request, response, config) {
   }
 }
 
-async function serveUpload(request, response, config, pathname) {
-  const filename = decodeURIComponent(pathname.slice('/uploads/'.length));
+async function handleDownloadGrant(request, response, config, fileId) {
+  if (config.tcp.internalSecret.length < 32) {
+    jsonResponse(response, 503, { error: 'file access service is not configured' }, config.http.corsOrigin);
+    return;
+  }
+  const token = bearerToken(request);
+  if (!token) {
+    jsonResponse(response, 401, { error: 'valid bearer token required' }, config.http.corsOrigin);
+    return;
+  }
+
+  let authorization;
+  try {
+    authorization = await requestBackend(config, {
+      type: 'authorize_file_download',
+      token,
+      internal_secret: config.tcp.internalSecret,
+      file_id: fileId
+    });
+  } catch (error) {
+    console.error(`File authorization backend failed: ${error.message}`);
+    jsonResponse(response, 502, { error: 'file access service unavailable' }, config.http.corsOrigin);
+    return;
+  }
+  if (authorization.type !== 'file_download_authorized' ||
+      authorization.success !== 'true' ||
+      authorization.file_id !== fileId) {
+    jsonResponse(response, 403, { error: 'file access denied' }, config.http.corsOrigin);
+    return;
+  }
+
+  try {
+    const grant = createSignedDownloadPath({
+      publicUploadBase: config.http.publicUploadBase,
+      fileId,
+      filename: authorization.stored_filename,
+      secret: config.tcp.internalSecret,
+      ttlSeconds: config.http.downloadUrlTtlSeconds
+    });
+    jsonResponse(response, 200, {
+      type: 'file_download_grant',
+      file_id: fileId,
+      original_filename: authorization.original_filename,
+      mime_type: authorization.mime_type,
+      size: authorization.size,
+      url: grant.url,
+      expires_at: String(grant.expiresAt)
+    }, config.http.corsOrigin);
+  } catch (error) {
+    jsonResponse(response, 502, { error: 'invalid file authorization response' }, config.http.corsOrigin);
+  }
+}
+
+async function serveUpload(request, response, config, url) {
+  let filename;
+  try {
+    filename = decodeURIComponent(url.pathname.slice('/uploads/'.length));
+  } catch (error) {
+    jsonResponse(response, 403, { error: 'file access denied' }, config.http.corsOrigin);
+    return;
+  }
   if (!/^[0-9a-f-]{36}\.[a-z0-9]{1,8}$/.test(filename) ||
-      path.basename(filename) !== filename) {
-    jsonResponse(response, 404, { error: 'file not found' }, config.http.corsOrigin);
+      path.basename(filename) !== filename ||
+      !verifySignedDownload({
+        url,
+        filename,
+        secret: config.tcp.internalSecret,
+        ttlSeconds: config.http.downloadUrlTtlSeconds
+      })) {
+    jsonResponse(response, 403, { error: 'file access denied' }, config.http.corsOrigin);
     return;
   }
 
@@ -347,7 +416,7 @@ async function serveUpload(request, response, config, pathname) {
       .find((entry) => entry[1] === extension)?.[0] || 'application/octet-stream';
     response.writeHead(200, {
       'Access-Control-Allow-Origin': config.http.corsOrigin,
-      'Cache-Control': 'private, max-age=3600',
+      'Cache-Control': 'no-store',
       'Content-Length': stat.size,
       'Content-Type': mimeType,
       'X-Content-Type-Options': 'nosniff'
@@ -374,8 +443,14 @@ async function handleHttpRequest(request, response, config) {
     await handleUpload(request, response, config);
     return;
   }
+  const downloadGrantMatch =
+    /^\/api\/files\/([0-9a-f-]{36})\/download-url$/.exec(url.pathname);
+  if (request.method === 'POST' && downloadGrantMatch) {
+    await handleDownloadGrant(request, response, config, downloadGrantMatch[1]);
+    return;
+  }
   if (request.method === 'GET' && url.pathname.startsWith('/uploads/')) {
-    await serveUpload(request, response, config, url.pathname);
+    await serveUpload(request, response, config, url);
     return;
   }
   jsonResponse(response, 404, { error: 'not found' }, config.http.corsOrigin);

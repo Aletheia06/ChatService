@@ -1436,6 +1436,47 @@ void ChatServer::registerFile(const ChatSessionPtr& session,
   session->sendJson(response);
 }
 
+void ChatServer::authorizeFileDownload(const ChatSessionPtr& session,
+                                       const JsonObject& request)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  if (!matchesInternalSecret(internalSecret_,
+                             fieldOrEmpty(request, "internal_secret")))
+  {
+    session->sendJson(makeErrorResponse("file access denied"));
+    return;
+  }
+
+  User user;
+  std::string error;
+  if (!authService_.authenticate(fieldOrEmpty(request, "token"),
+                                 &user,
+                                 &error))
+  {
+    session->sendJson(makeErrorResponse("file access denied"));
+    return;
+  }
+
+  const std::string fileId = fieldOrEmpty(request, "file_id");
+  FileRecord file;
+  if (!isValidCallId(fileId) ||
+      !storage_.findAccessibleFile(user.username, fileId, &file))
+  {
+    session->sendJson(makeErrorResponse("file access denied"));
+    return;
+  }
+
+  JsonObject response;
+  response["type"] = "file_download_authorized";
+  response["success"] = "true";
+  response["file_id"] = file.fileId;
+  response["stored_filename"] = file.storedFilename;
+  response["original_filename"] = file.originalFilename;
+  response["mime_type"] = file.mimeType;
+  response["size"] = int64ToString(file.size);
+  session->sendJson(response);
+}
+
 void ChatServer::sendFileMessage(const ChatSessionPtr& session,
                                  const std::string& target,
                                  const std::string& fileId)
@@ -1502,6 +1543,11 @@ void ChatServer::sendFileMessage(const ChatSessionPtr& session,
   response["target"] = targetUser.username;
   response["id"] = int64ToString(messageId);
   response["created_at"] = int64ToString(createdAt);
+  response["file_id"] = file.fileId;
+  response["original_filename"] = file.originalFilename;
+  response["mime_type"] = file.mimeType;
+  response["size"] = int64ToString(file.size);
+  response["checksum"] = file.checksum;
   session->sendJson(response);
 }
 

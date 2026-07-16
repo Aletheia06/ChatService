@@ -37,6 +37,7 @@ module.exports = {
     publicUploadBase: process.env.PUBLIC_UPLOAD_BASE_URL || '/uploads',
     maxUploadBytes: integerFromEnv('MAX_UPLOAD_BYTES', 25 * 1024 * 1024),
     backendTimeoutMs: integerFromEnv('BACKEND_HTTP_TIMEOUT_MS', 5000),
-    corsOrigin: process.env.CORS_ORIGIN || '*'
+    corsOrigin: process.env.CORS_ORIGIN || '*',
+    downloadUrlTtlSeconds: integerFromEnv('DOWNLOAD_URL_TTL_SECONDS', 5 * 60)
   }
 };

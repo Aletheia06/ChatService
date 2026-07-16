@@ -53,6 +53,7 @@ const state = {
   sessions: [],
   rooms: new Set(),
   conversations: new Map(),
+  pendingUploads: new Map(),
   pendingRoomAction: null,
   roomDialogMode: null,
   localMessageSequence: 0,
@@ -151,6 +152,20 @@ function defaultUploadUrl() {
   }
   gateway.protocol = gateway.protocol === 'wss:' ? 'https:' : 'http:';
   gateway.pathname = '/api/upload';
+  gateway.search = '';
+  gateway.hash = '';
+  return gateway.toString();
+}
+
+function downloadGrantUrl(fileId) {
+  const gateway = new URL(elements.gatewayUrl.value || defaultGatewayUrl());
+  const pathname = `/api/files/${encodeURIComponent(fileId)}/download-url`;
+  if ((window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+      gateway.host === window.location.host) {
+    return `${window.location.origin}${pathname}`;
+  }
+  gateway.protocol = gateway.protocol === 'wss:' ? 'https:' : 'http:';
+  gateway.pathname = pathname;
   gateway.search = '';
   gateway.hash = '';
   return gateway.toString();
@@ -541,22 +556,49 @@ function appendBubble(message) {
   const text = document.createElement('div');
   text.className = 'message-text';
   if (message.file) {
-    const link = document.createElement('a');
-    link.href = message.file.url;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.download = message.file.originalFilename || '';
-    if (message.file.mimeType && message.file.mimeType.startsWith('image/')) {
-      const image = document.createElement('img');
-      image.className = 'message-image';
-      image.src = message.file.url;
-      image.alt = message.file.originalFilename || 'Shared image';
-      link.appendChild(image);
-    } else {
-      link.className = 'file-download';
-      link.textContent = `Download ${message.file.originalFilename || 'file'} (${formatFileSize(message.file.size)})`;
+    if (message.file.url &&
+        Number(message.file.expiresAt) <= Math.floor(Date.now() / 1000)) {
+      message.file.url = '';
+      message.file.downloadState = 'expired';
     }
-    text.appendChild(link);
+    if (message.file.url) {
+      const link = document.createElement('a');
+      link.href = message.file.url;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.download = message.file.originalFilename || '';
+      if (message.file.mimeType && message.file.mimeType.startsWith('image/')) {
+        const image = document.createElement('img');
+        image.className = 'message-image';
+        image.src = message.file.url;
+        image.alt = message.file.originalFilename || 'Shared image';
+        link.appendChild(image);
+      } else {
+        link.className = 'file-download';
+        link.textContent = `Download ${message.file.originalFilename || 'file'} (${formatFileSize(message.file.size)})`;
+      }
+      text.appendChild(link);
+    } else {
+      const accessButton = document.createElement('button');
+      accessButton.type = 'button';
+      accessButton.className = 'file-download';
+      accessButton.disabled = message.file.downloadState === 'loading';
+      accessButton.textContent = message.file.downloadState === 'error'
+        ? 'Retry file access'
+        : message.file.downloadState === 'expired'
+          ? 'Refresh file access'
+          : 'Authorizing file...';
+      accessButton.addEventListener('click', () => {
+        message.file.downloadState = 'idle';
+        ensureAuthorizedFileUrl(message.file);
+      });
+      text.appendChild(accessButton);
+      if (message.file.downloadState !== 'loading' &&
+          message.file.downloadState !== 'error' &&
+          message.file.downloadState !== 'expired') {
+        ensureAuthorizedFileUrl(message.file);
+      }
+    }
   } else {
     text.textContent = message.content || '';
   }
@@ -1467,6 +1509,22 @@ function handleOk(message) {
     return;
   }
 
+  if (text === 'file message sent' || text === 'file message saved') {
+    const pending = state.pendingUploads.get(message.file_id);
+    if (pending) {
+      state.pendingUploads.delete(message.file_id);
+      addMessageToConversation(CONVERSATION.PRIVATE, pending.target, {
+        id: message.id,
+        sender: `Me -> ${pending.target}`,
+        file: fileFromMessage(message),
+        createdAt: message.created_at,
+        kind: MESSAGE_KIND.MINE
+      }, true, false);
+    }
+    setActionStatus('File uploaded and sent.');
+    return;
+  }
+
   if (text) {
     appendSystemMessage(text);
   }
@@ -1514,7 +1572,7 @@ function handlePrivateMessage(message) {
 }
 
 function fileFromMessage(message) {
-  if (!message.file_id || !message.url) {
+  if (!message.file_id) {
     return null;
   }
   return {
@@ -1522,8 +1580,11 @@ function fileFromMessage(message) {
     originalFilename: message.original_filename || 'file',
     mimeType: message.mime_type || 'application/octet-stream',
     size: message.size || 0,
-    url: resolveFileUrl(message.url),
-    checksum: message.checksum || ''
+    url: '',
+    checksum: message.checksum || '',
+    expiresAt: 0,
+    downloadState: 'idle',
+    expiryTimer: null
   };
 }
 
@@ -1540,6 +1601,49 @@ function resolveFileUrl(url) {
   gateway.search = '';
   gateway.hash = '';
   return gateway.toString();
+}
+
+async function ensureAuthorizedFileUrl(file) {
+  if (!state.loggedIn || !state.token || !file || !file.fileId ||
+      file.downloadState === 'loading') {
+    return;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (file.url && Number(file.expiresAt) > now) {
+    return;
+  }
+  file.url = '';
+  file.downloadState = 'loading';
+  try {
+    const grant = await window.ChatUpload.requestDownloadUrl({
+      endpoint: downloadGrantUrl(file.fileId),
+      token: state.token
+    });
+    if (grant.file_id !== file.fileId || !grant.url) {
+      throw new Error('Invalid file access response');
+    }
+    const expiresAt = Number(grant.expires_at || 0);
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= now) {
+      throw new Error('Invalid file access expiration');
+    }
+    file.url = resolveFileUrl(grant.url);
+    file.expiresAt = expiresAt;
+    file.downloadState = 'ready';
+    if (file.expiryTimer !== null) {
+      clearTimeout(file.expiryTimer);
+    }
+    const delayMs = Math.max(0, (file.expiresAt - now) * 1000);
+    file.expiryTimer = setTimeout(() => {
+      file.url = '';
+      file.downloadState = 'expired';
+      file.expiryTimer = null;
+      renderMessages();
+    }, delayMs);
+  } catch (error) {
+    file.downloadState = 'error';
+    file.downloadError = error.message;
+  }
+  renderMessages();
 }
 
 function handleFileMessage(message) {
@@ -1712,20 +1816,16 @@ async function uploadCurrentFile() {
     const type = String(metadata.mime_type || '').startsWith('image/')
       ? 'image_message'
       : 'file_message';
+    state.pendingUploads.set(metadata.file_id, { target, metadata });
     if (!sendMessage(type, {
       target,
       file_id: metadata.file_id
     })) {
+      state.pendingUploads.delete(metadata.file_id);
       return;
     }
-    addMessageToConversation(CONVERSATION.PRIVATE, target, {
-      sender: `Me -> ${target}`,
-      file: fileFromMessage(metadata),
-      createdAt: Math.floor(Date.now() / 1000),
-      kind: MESSAGE_KIND.MINE
-    }, true, false);
     elements.fileInput.value = '';
-    setActionStatus('File uploaded and sent.');
+    setActionStatus('File uploaded. Waiting for message confirmation...');
   } catch (error) {
     setActionStatus(error.message, true);
   } finally {
@@ -1734,16 +1834,29 @@ async function uploadCurrentFile() {
 }
 
 function finishLogout(message = 'Logged out.') {
+  for (const conversation of state.conversations.values()) {
+    for (const item of conversation.messages) {
+      if (item.file && item.file.expiryTimer !== null) {
+        clearTimeout(item.file.expiryTimer);
+      }
+    }
+  }
   state.loggedIn = false;
   state.username = '';
   state.token = '';
+  state.current = null;
   state.users.clear();
   state.friendPresence.clear();
   state.friendRequests = [];
   state.blockedUsers = [];
   renderBlockedUsers();
   state.sessions = [];
+  state.pendingUploads.clear();
+  state.rooms.clear();
+  state.conversations.clear();
+  state.localMessageSequence = 0;
   renderSessions();
+  renderMessages();
   elements.oldPasswordInput.value = '';
   elements.newPasswordInput.value = '';
   setSessionStatus('');

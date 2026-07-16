@@ -28,6 +28,21 @@ function uploadFile({ endpoint, file, token, onProgress }) {
   });
 }
 
+async function requestDownloadUrl({ endpoint, token }) {
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`
+    }
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(body.error || `File access failed with HTTP ${response.status}`);
+  }
+  return body;
+}
+
 window.ChatUpload = {
-  uploadFile
+  uploadFile,
+  requestDownloadUrl
 };

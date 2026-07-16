@@ -66,6 +66,8 @@ class ChatServer
                    const std::string& message);
   void registerFile(const ChatSessionPtr& session,
                     const JsonObject& request);
+  void authorizeFileDownload(const ChatSessionPtr& session,
+                             const JsonObject& request);
   void sendFileMessage(const ChatSessionPtr& session,
                        const std::string& target,
                        const std::string& fileId);

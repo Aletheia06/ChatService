@@ -188,6 +188,9 @@ class ChatStorage
 
   bool saveFile(const FileRecord& file, std::string* error);
   bool findFile(const std::string& fileId, FileRecord* file);
+  bool findAccessibleFile(const std::string& username,
+                          const std::string& fileId,
+                          FileRecord* file);
 
   static std::string privateConversationId(const std::string& userA,
                                            const std::string& userB);

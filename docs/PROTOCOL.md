@@ -98,6 +98,7 @@ removes only the caller's block and never recreates the old friendship.
 - `history_private` -> `history_private_result`
 - `history_room` -> `history_room_result`
 - `register_file` -> `file_metadata` (internal gateway request)
+- `authorize_file_download` -> `file_download_authorized` (internal gateway request)
 - `file_message`
 - `image_message`
 
@@ -130,10 +131,27 @@ devices, not echoed to the sender's other devices. All devices can recover the
 persisted record through history. Cross-device live synchronization is a
 later message-lifecycle feature.
 
-At this phase, the gateway's `GET /uploads/<generated-name>` is intentionally
-unauthenticated. The checked-in Nginx template does not expose it. The random
-filename is not an authorization boundary; keep the gateway private and do not
-expose sensitive uploads until the planned authorized download flow exists.
+The stored `url` field is a resource locator, not an authorization boundary.
+Clients must not fetch it directly. To preview or download a file, they send an
+authenticated `POST /api/files/<file_id>/download-url` with the same Bearer
+session token used for upload. The gateway sends the internal
+`authorize_file_download` request to the C++ service. Authorization succeeds
+only when the file is already attached to a message in a conversation the
+requesting user can currently access. A private-file grant therefore requires
+the requester to be a participant and the accepted friendship to remain valid;
+room membership is checked from SQLite when a room file record exists.
+
+The gateway returns a short-lived `file_download_grant` containing `url` and
+`expires_at`. The URL is an HMAC capability over the file ID, stored filename,
+and expiration time. It never contains the session token. The default lifetime
+is 300 seconds and can be shortened with `DOWNLOAD_URL_TTL_SECONDS` (maximum
+3600). `GET /uploads/<generated-name>` rejects missing, expired, or modified
+signatures with HTTP 403. A grant may remain usable until its short expiration
+even if access is revoked immediately afterward; clients obtain a new grant
+only after a fresh server authorization check.
+
+The checked-in Nginx template remains gated because the cloud target is
+`UNKNOWN / BLOCKED`; externally reachable routes are deployment-stage work.
 
 ## WebRTC Signaling
 

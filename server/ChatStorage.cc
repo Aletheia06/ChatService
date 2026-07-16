@@ -1537,6 +1537,58 @@ bool ChatStorage::findFile(const std::string& fileId, FileRecord* file)
   return found;
 }
 
+bool ChatStorage::findAccessibleFile(const std::string& username,
+                                     const std::string& fileId,
+                                     FileRecord* file)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT f.file_id, f.user_id, uploader.username, "
+      "f.original_filename, f.stored_filename, f.mime_type, f.size, f.url, "
+      "f.checksum, f.created_at FROM files f "
+      "JOIN users uploader ON uploader.id = f.user_id "
+      "WHERE f.file_id = ? AND ("
+      "EXISTS ("
+      "SELECT 1 FROM messages m "
+      "JOIN users current_user ON current_user.username = ? "
+      "JOIN users peer ON peer.username = CASE "
+      "WHEN m.sender = current_user.username THEN m.receiver ELSE m.sender END "
+      "JOIN friendships friendship "
+      "ON friendship.user_low = MIN(current_user.id, peer.id) "
+      "AND friendship.user_high = MAX(current_user.id, peer.id) "
+      "WHERE m.file_id = f.file_id AND m.conversation_type = 'private' "
+      "AND (m.sender = current_user.username "
+      "OR m.receiver = current_user.username) "
+      "AND current_user.status = 'active' AND peer.status = 'active' "
+      "AND NOT EXISTS (SELECT 1 FROM blocks b WHERE "
+      "(b.blocker_id = current_user.id AND b.blocked_id = peer.id) OR "
+      "(b.blocker_id = peer.id AND b.blocked_id = current_user.id))"
+      ") OR EXISTS ("
+      "SELECT 1 FROM messages m "
+      "JOIN rooms r ON r.name = m.room_id "
+      "JOIN users current_user ON current_user.username = ? "
+      "JOIN room_members member ON member.room_id = r.id "
+      "AND member.user_id = current_user.id "
+      "WHERE m.file_id = f.file_id AND m.conversation_type = 'room' "
+      "AND current_user.status = 'active'"
+      "));";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, fileId);
+  bindText(statement, 2, username);
+  bindText(statement, 3, username);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  if (found)
+  {
+    *file = fileFromStatement(statement);
+  }
+  sqlite3_finalize(statement);
+  return found;
+}
+
 bool ChatStorage::dumpAllMessagesJson(const std::string& outputPath,
                                       std::string* error)
 {

@@ -576,8 +576,19 @@ input:focus {
 }
 
 .file-download {
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: inherit;
+  cursor: pointer;
+  font: inherit;
   font-weight: 700;
+  text-decoration: underline;
+}
+
+.file-download:disabled {
+  cursor: wait;
+  opacity: 0.72;
 }
 
 .message-time {

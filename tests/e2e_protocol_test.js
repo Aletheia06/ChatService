@@ -249,12 +249,8 @@ async function main() {
       assert.equal(metadata.size, '4');
       fileId = metadata.file_id;
 
-      const downloadResponse = await fetch(new URL(metadata.url, uploadBase));
-      assert.equal(downloadResponse.status, 200);
-      assert.deepEqual(
-        Buffer.from(await downloadResponse.arrayBuffer()),
-        Buffer.from([1, 2, 3, 4])
-      );
+      const unsignedDownload = await fetch(new URL(metadata.url, uploadBase));
+      assert.equal(unsignedDownload.status, 403);
     } else {
       assert.ok(internalSecret.length >= 32, 'CHATSERVICE_INTERNAL_SECRET is required');
       fileId = '11111111-1111-4111-8111-111111111111';
@@ -288,6 +284,38 @@ async function main() {
     const fileResult = await fileAck;
     assert.equal(fileResult.persistence_status, 'stored');
     assert.equal(fileResult.fanout_status, 'attempted');
+    assert.equal(fileResult.file_id, fileId);
+
+    if (uploadBase) {
+      for (const token of [secondAliceLogin.token, bobLogin.token]) {
+        const grantResponse = await fetch(
+          `${uploadBase}/api/files/${fileId}/download-url`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` }
+          }
+        );
+        const grant = await grantResponse.json();
+        assert.equal(grantResponse.status, 200, JSON.stringify(grant));
+        assert.equal(grant.file_id, fileId);
+        assert.equal(grant.url.includes(token), false);
+        const downloadResponse = await fetch(new URL(grant.url, uploadBase));
+        assert.equal(downloadResponse.status, 200);
+        assert.deepEqual(
+          Buffer.from(await downloadResponse.arrayBuffer()),
+          Buffer.from([1, 2, 3, 4])
+        );
+      }
+
+      const deniedGrant = await fetch(
+        `${uploadBase}/api/files/${fileId}/download-url`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${'f'.repeat(64)}` }
+        }
+      );
+      assert.equal(deniedGrant.status, 403);
+    }
 
     const callInvite = bob.waitFor(
       (m) => m.type === 'call_invite' && m.from === aliceName

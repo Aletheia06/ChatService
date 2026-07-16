@@ -147,6 +147,10 @@ void ChatSession::handleRequest(const JsonObject& request)
   {
     server_->registerFile(shared_from_this(), request);
   }
+  else if (type == "authorize_file_download")
+  {
+    server_->authorizeFileDownload(shared_from_this(), request);
+  }
   else if (type == "file_message" || type == "image_message")
   {
     server_->sendFileMessage(shared_from_this(),
