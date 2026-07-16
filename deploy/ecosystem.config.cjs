@@ -1,3 +1,11 @@
+const internalSecret = process.env.CHATSERVICE_INTERNAL_SECRET || '';
+
+if (internalSecret.length < 32) {
+  throw new Error(
+    'CHATSERVICE_INTERNAL_SECRET must be provided with at least 32 characters'
+  );
+}
+
 module.exports = {
   apps: [
     {
@@ -9,7 +17,12 @@ module.exports = {
         WS_HOST: '127.0.0.1',
         WS_PORT: '9000',
         CHAT_TCP_HOST: '127.0.0.1',
-        CHAT_TCP_PORT: '8888'
+        CHAT_TCP_PORT: '8888',
+        CHATSERVICE_INTERNAL_SECRET: internalSecret,
+        UPLOAD_DIR: '/var/lib/aletheia-chat/uploads',
+        PUBLIC_UPLOAD_BASE_URL: '/uploads',
+        MAX_UPLOAD_BYTES: String(25 * 1024 * 1024),
+        CORS_ORIGIN: 'https://aletheia6.top'
       },
       autorestart: true,
       max_restarts: 10,

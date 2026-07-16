@@ -15,6 +15,7 @@ namespace
 
 const int kDefaultHistoryLimit = 50;
 const int kMaxHistoryLimit = 500;
+const int kSchemaVersion = 1;
 
 int sanitizeLimit(int limit)
 {
@@ -22,21 +23,14 @@ int sanitizeLimit(int limit)
   {
     return kDefaultHistoryLimit;
   }
-  if (limit > kMaxHistoryLimit)
-  {
-    return kMaxHistoryLimit;
-  }
-  return limit;
+  return std::min(limit, kMaxHistoryLimit);
 }
 
 std::string columnText(sqlite3_stmt* statement, int column)
 {
   const unsigned char* text = sqlite3_column_text(statement, column);
-  if (text == NULL)
-  {
-    return std::string();
-  }
-  return reinterpret_cast<const char*>(text);
+  return text == NULL ? std::string()
+                      : reinterpret_cast<const char*>(text);
 }
 
 void bindText(sqlite3_stmt* statement, int index, const std::string& value)
@@ -46,6 +40,103 @@ void bindText(sqlite3_stmt* statement, int index, const std::string& value)
                     value.c_str(),
                     static_cast<int>(value.size()),
                     SQLITE_TRANSIENT);
+}
+
+User userFromStatement(sqlite3_stmt* statement, int offset = 0)
+{
+  User user;
+  user.id = sqlite3_column_int64(statement, offset + 0);
+  user.username = columnText(statement, offset + 1);
+  user.displayName = columnText(statement, offset + 2);
+  user.passwordHash = columnText(statement, offset + 3);
+  user.avatarUrl = columnText(statement, offset + 4);
+  user.createdAt = sqlite3_column_int64(statement, offset + 5);
+  user.updatedAt = sqlite3_column_int64(statement, offset + 6);
+  user.lastLoginAt = sqlite3_column_int64(statement, offset + 7);
+  user.status = columnText(statement, offset + 8);
+  user.bio = columnText(statement, offset + 9);
+  return user;
+}
+
+UserSummary userSummaryFromStatement(sqlite3_stmt* statement)
+{
+  UserSummary user;
+  user.id = sqlite3_column_int64(statement, 0);
+  user.username = columnText(statement, 1);
+  user.displayName = columnText(statement, 2);
+  user.avatarUrl = columnText(statement, 3);
+  user.status = columnText(statement, 4);
+  return user;
+}
+
+FileRecord fileFromStatement(sqlite3_stmt* statement, int offset = 0)
+{
+  FileRecord file;
+  file.fileId = columnText(statement, offset + 0);
+  file.userId = sqlite3_column_int64(statement, offset + 1);
+  file.uploader = columnText(statement, offset + 2);
+  file.originalFilename = columnText(statement, offset + 3);
+  file.storedFilename = columnText(statement, offset + 4);
+  file.mimeType = columnText(statement, offset + 5);
+  file.size = sqlite3_column_int64(statement, offset + 6);
+  file.url = columnText(statement, offset + 7);
+  file.checksum = columnText(statement, offset + 8);
+  file.createdAt = sqlite3_column_int64(statement, offset + 9);
+  return file;
+}
+
+Message messageFromStatement(sqlite3_stmt* statement)
+{
+  Message message;
+  message.id = sqlite3_column_int64(statement, 0);
+  message.conversationType = columnText(statement, 1);
+  message.conversationId = columnText(statement, 2);
+  message.sender = columnText(statement, 3);
+  message.receiver = columnText(statement, 4);
+  message.roomId = columnText(statement, 5);
+  message.content = columnText(statement, 6);
+  message.createdAt = sqlite3_column_int64(statement, 7);
+  message.messageType = columnText(statement, 8);
+  message.fileId = columnText(statement, 9);
+  message.file = fileFromStatement(statement, 10);
+  return message;
+}
+
+const char* kUserSelect =
+    "SELECT users.id, users.username, users.display_name, "
+    "users.password_hash, users.avatar_url, users.created_at, "
+    "users.updated_at, COALESCE(users.last_login_at, 0), users.status, "
+    "COALESCE(users.bio, '') FROM users ";
+
+const char* kMessageSelect =
+    "SELECT m.id, m.conversation_type, m.conversation_id, m.sender, "
+    "m.receiver, m.room_id, m.content, m.created_at, "
+    "COALESCE(m.message_type, 'text'), COALESCE(m.file_id, ''), "
+    "COALESCE(f.file_id, ''), COALESCE(f.user_id, 0), "
+    "COALESCE(u.username, ''), COALESCE(f.original_filename, ''), "
+    "COALESCE(f.stored_filename, ''), COALESCE(f.mime_type, ''), "
+    "COALESCE(f.size, 0), COALESCE(f.url, ''), "
+    "COALESCE(f.checksum, ''), COALESCE(f.created_at, 0) "
+    "FROM messages m "
+    "LEFT JOIN files f ON f.file_id = m.file_id "
+    "LEFT JOIN users u ON u.id = f.user_id ";
+
+bool userIdsAreFriends(sqlite3* db, int64_t userA, int64_t userB)
+{
+  const int64_t low = std::min(userA, userB);
+  const int64_t high = std::max(userA, userB);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT 1 FROM friendships WHERE user_low = ? AND user_high = ?;";
+  if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, low);
+  sqlite3_bind_int64(statement, 2, high);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  sqlite3_finalize(statement);
+  return found;
 }
 
 void writeJsonField(std::ostream& stream,
@@ -75,20 +166,6 @@ void writeJsonIntField(std::ostream& stream,
   stream << "\"" << escapeJsonString(name) << "\":" << value;
 }
 
-Message messageFromStatement(sqlite3_stmt* statement)
-{
-  Message message;
-  message.id = sqlite3_column_int64(statement, 0);
-  message.conversationType = columnText(statement, 1);
-  message.conversationId = columnText(statement, 2);
-  message.sender = columnText(statement, 3);
-  message.receiver = columnText(statement, 4);
-  message.roomId = columnText(statement, 5);
-  message.content = columnText(statement, 6);
-  message.createdAt = sqlite3_column_int64(statement, 7);
-  return message;
-}
-
 }  // namespace
 
 ChatStorage::ChatStorage()
@@ -113,27 +190,776 @@ bool ChatStorage::init(const std::string& dbPath)
   }
 
   sqlite3_busy_timeout(db_, 5000);
-
-  if (!exec("PRAGMA journal_mode=WAL;") ||
+  if (!exec("PRAGMA foreign_keys=ON;") ||
+      !exec("PRAGMA journal_mode=WAL;") ||
       !exec("PRAGMA synchronous=NORMAL;") ||
-      !exec("CREATE TABLE IF NOT EXISTS messages ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "conversation_type TEXT NOT NULL,"
-            "conversation_id TEXT NOT NULL,"
-            "sender TEXT NOT NULL,"
-            "receiver TEXT,"
-            "room_id TEXT,"
-            "content TEXT NOT NULL,"
-            "created_at INTEGER NOT NULL"
-            ");") ||
-      !exec("CREATE INDEX IF NOT EXISTS idx_messages_conversation_time "
-            "ON messages(conversation_type, conversation_id, created_at);"))
+      !migrate())
   {
     close();
     return false;
   }
-
   return true;
+}
+
+bool ChatStorage::migrate()
+{
+  sqlite3_stmt* userVersionStatement = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "PRAGMA user_version;",
+                        -1,
+                        &userVersionStatement,
+                        NULL) != SQLITE_OK ||
+      sqlite3_step(userVersionStatement) != SQLITE_ROW)
+  {
+    if (userVersionStatement != NULL)
+    {
+      sqlite3_finalize(userVersionStatement);
+    }
+    return false;
+  }
+  const int userVersion = sqlite3_column_int(userVersionStatement, 0);
+  sqlite3_finalize(userVersionStatement);
+  if (userVersion > kSchemaVersion)
+  {
+    return false;
+  }
+
+  if (!exec("BEGIN IMMEDIATE;"))
+  {
+    return false;
+  }
+
+  if (!exec("CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "version INTEGER PRIMARY KEY,"
+            "applied_at INTEGER NOT NULL"
+            ");"))
+  {
+    exec("ROLLBACK;");
+    return false;
+  }
+
+  sqlite3_stmt* migrationVersionStatement = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "SELECT COALESCE(MAX(version), 0) "
+                        "FROM schema_migrations;",
+                        -1,
+                        &migrationVersionStatement,
+                        NULL) != SQLITE_OK ||
+      sqlite3_step(migrationVersionStatement) != SQLITE_ROW)
+  {
+    if (migrationVersionStatement != NULL)
+    {
+      sqlite3_finalize(migrationVersionStatement);
+    }
+    exec("ROLLBACK;");
+    return false;
+  }
+  const int migrationVersion =
+      sqlite3_column_int(migrationVersionStatement, 0);
+  sqlite3_finalize(migrationVersionStatement);
+  if (migrationVersion > kSchemaVersion)
+  {
+    exec("ROLLBACK;");
+    return false;
+  }
+
+  const bool ok =
+      exec("CREATE TABLE IF NOT EXISTS users ("
+           "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+           "username TEXT NOT NULL COLLATE NOCASE UNIQUE,"
+           "display_name TEXT NOT NULL,"
+           "password_hash TEXT NOT NULL,"
+           "avatar_url TEXT NOT NULL DEFAULT '',"
+           "created_at INTEGER NOT NULL,"
+           "updated_at INTEGER NOT NULL,"
+           "last_login_at INTEGER,"
+           "status TEXT NOT NULL DEFAULT 'active',"
+           "bio TEXT"
+           ");") &&
+      exec("CREATE TABLE IF NOT EXISTS sessions ("
+           "token_hash TEXT PRIMARY KEY,"
+           "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "created_at INTEGER NOT NULL,"
+           "expires_at INTEGER NOT NULL,"
+           "revoked_at INTEGER,"
+           "last_seen_at INTEGER NOT NULL"
+           ");") &&
+      exec("CREATE INDEX IF NOT EXISTS idx_sessions_user "
+           "ON sessions(user_id, expires_at);") &&
+      exec("CREATE TABLE IF NOT EXISTS friendships ("
+           "user_low INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "user_high INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "created_at INTEGER NOT NULL,"
+           "PRIMARY KEY(user_low, user_high),"
+           "CHECK(user_low < user_high)"
+           ");") &&
+      exec("CREATE INDEX IF NOT EXISTS idx_friendships_high "
+           "ON friendships(user_high);") &&
+      exec("CREATE TABLE IF NOT EXISTS friend_requests ("
+           "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+           "from_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "to_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "status TEXT NOT NULL DEFAULT 'pending',"
+           "created_at INTEGER NOT NULL,"
+           "responded_at INTEGER,"
+           "CHECK(from_user_id <> to_user_id)"
+           ");") &&
+      exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_friend_requests_pending "
+           "ON friend_requests(from_user_id, to_user_id) "
+           "WHERE status = 'pending';") &&
+      exec("CREATE INDEX IF NOT EXISTS idx_friend_requests_recipient "
+           "ON friend_requests(to_user_id, status, created_at);") &&
+      exec("CREATE TABLE IF NOT EXISTS rooms ("
+           "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+           "name TEXT NOT NULL UNIQUE,"
+           "created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,"
+           "created_at INTEGER NOT NULL"
+           ");") &&
+      exec("CREATE TABLE IF NOT EXISTS room_members ("
+           "room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,"
+           "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "joined_at INTEGER NOT NULL,"
+           "PRIMARY KEY(room_id, user_id)"
+           ");") &&
+      exec("CREATE TABLE IF NOT EXISTS files ("
+           "file_id TEXT PRIMARY KEY,"
+           "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "original_filename TEXT NOT NULL,"
+           "stored_filename TEXT NOT NULL UNIQUE,"
+           "mime_type TEXT NOT NULL,"
+           "size INTEGER NOT NULL,"
+           "url TEXT NOT NULL,"
+           "checksum TEXT NOT NULL,"
+           "created_at INTEGER NOT NULL"
+           ");") &&
+      exec("CREATE INDEX IF NOT EXISTS idx_files_user "
+           "ON files(user_id, created_at);") &&
+      exec("CREATE TABLE IF NOT EXISTS messages ("
+           "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+           "conversation_type TEXT NOT NULL,"
+           "conversation_id TEXT NOT NULL,"
+           "sender TEXT NOT NULL,"
+           "receiver TEXT,"
+           "room_id TEXT,"
+           "content TEXT NOT NULL,"
+           "created_at INTEGER NOT NULL,"
+           "message_type TEXT NOT NULL DEFAULT 'text',"
+           "file_id TEXT REFERENCES files(file_id)"
+           ");");
+
+  bool columnsOk = ok;
+  if (columnsOk && !columnExists("messages", "message_type"))
+  {
+    columnsOk = exec("ALTER TABLE messages ADD COLUMN "
+                     "message_type TEXT NOT NULL DEFAULT 'text';");
+  }
+  if (columnsOk && !columnExists("messages", "file_id"))
+  {
+    columnsOk = exec("ALTER TABLE messages ADD COLUMN "
+                     "file_id TEXT REFERENCES files(file_id);");
+  }
+
+  const bool indexesOk =
+      columnsOk &&
+      exec("CREATE INDEX IF NOT EXISTS idx_messages_conversation_time "
+           "ON messages(conversation_type, conversation_id, created_at);") &&
+      exec("CREATE INDEX IF NOT EXISTS idx_messages_file "
+           "ON messages(file_id);") &&
+      exec("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+           "VALUES (1, CAST(strftime('%s','now') AS INTEGER));") &&
+      exec("PRAGMA user_version=1;");
+
+  if (!indexesOk)
+  {
+    exec("ROLLBACK;");
+    return false;
+  }
+  return exec("COMMIT;");
+}
+
+bool ChatStorage::columnExists(const char* table, const char* column)
+{
+  std::string sql = "PRAGMA table_info(" + std::string(table) + ");";
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bool found = false;
+  while (sqlite3_step(statement) == SQLITE_ROW)
+  {
+    if (columnText(statement, 1) == column)
+    {
+      found = true;
+      break;
+    }
+  }
+  sqlite3_finalize(statement);
+  return found;
+}
+
+bool ChatStorage::createUser(const std::string& username,
+                             const std::string& displayName,
+                             const std::string& passwordHash,
+                             int64_t timestamp,
+                             User* user,
+                             std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "INSERT INTO users(username, display_name, password_hash, created_at, "
+      "updated_at) VALUES (?, ?, ?, ?, ?);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    *error = "failed to prepare user registration";
+    return false;
+  }
+  bindText(statement, 1, username);
+  bindText(statement, 2, displayName);
+  bindText(statement, 3, passwordHash);
+  sqlite3_bind_int64(statement, 4, timestamp);
+  sqlite3_bind_int64(statement, 5, timestamp);
+  const bool inserted = sqlite3_step(statement) == SQLITE_DONE;
+  const int status = sqlite3_extended_errcode(db_);
+  sqlite3_finalize(statement);
+  if (!inserted)
+  {
+    *error = status == SQLITE_CONSTRAINT_UNIQUE ||
+                     status == SQLITE_CONSTRAINT_PRIMARYKEY
+                 ? "username is already registered"
+                 : "failed to create user";
+    return false;
+  }
+
+  user->id = sqlite3_last_insert_rowid(db_);
+  user->username = username;
+  user->displayName = displayName;
+  user->passwordHash = passwordHash;
+  user->avatarUrl.clear();
+  user->createdAt = timestamp;
+  user->updatedAt = timestamp;
+  user->lastLoginAt = 0;
+  user->status = "active";
+  user->bio.clear();
+  return true;
+}
+
+bool ChatStorage::findUserByUsername(const std::string& username, User* user)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string sql = std::string(kUserSelect) + "WHERE username = ?;";
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, username);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  if (found)
+  {
+    *user = userFromStatement(statement);
+  }
+  sqlite3_finalize(statement);
+  return found;
+}
+
+bool ChatStorage::findUserById(int64_t userId, User* user)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string sql = std::string(kUserSelect) + "WHERE id = ?;";
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, userId);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  if (found)
+  {
+    *user = userFromStatement(statement);
+  }
+  sqlite3_finalize(statement);
+  return found;
+}
+
+bool ChatStorage::updateLastLogin(int64_t userId, int64_t timestamp)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "UPDATE users SET last_login_at = ?, updated_at = ? "
+                        "WHERE id = ?;",
+                        -1,
+                        &statement,
+                        NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, timestamp);
+  sqlite3_bind_int64(statement, 2, timestamp);
+  sqlite3_bind_int64(statement, 3, userId);
+  const bool ok = sqlite3_step(statement) == SQLITE_DONE;
+  sqlite3_finalize(statement);
+  return ok;
+}
+
+bool ChatStorage::createSession(int64_t userId,
+                                const std::string& tokenHash,
+                                int64_t createdAt,
+                                int64_t expiresAt)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "INSERT INTO sessions(token_hash, user_id, created_at, expires_at, "
+      "last_seen_at) VALUES (?, ?, ?, ?, ?);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, tokenHash);
+  sqlite3_bind_int64(statement, 2, userId);
+  sqlite3_bind_int64(statement, 3, createdAt);
+  sqlite3_bind_int64(statement, 4, expiresAt);
+  sqlite3_bind_int64(statement, 5, createdAt);
+  const bool ok = sqlite3_step(statement) == SQLITE_DONE;
+  sqlite3_finalize(statement);
+  return ok;
+}
+
+bool ChatStorage::validateSession(const std::string& tokenHash,
+                                  int64_t now,
+                                  User* user)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string sql =
+      std::string(kUserSelect) +
+      "JOIN sessions s ON s.user_id = users.id "
+      "WHERE s.token_hash = ? AND s.revoked_at IS NULL "
+      "AND s.expires_at > ? AND users.status = 'active';";
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, tokenHash);
+  sqlite3_bind_int64(statement, 2, now);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  if (found)
+  {
+    *user = userFromStatement(statement);
+  }
+  sqlite3_finalize(statement);
+
+  if (found)
+  {
+    sqlite3_stmt* update = NULL;
+    if (sqlite3_prepare_v2(db_,
+                          "UPDATE sessions SET last_seen_at = ? "
+                          "WHERE token_hash = ?;",
+                          -1,
+                          &update,
+                          NULL) == SQLITE_OK)
+    {
+      sqlite3_bind_int64(update, 1, now);
+      bindText(update, 2, tokenHash);
+      sqlite3_step(update);
+      sqlite3_finalize(update);
+    }
+  }
+  return found;
+}
+
+bool ChatStorage::revokeSession(const std::string& tokenHash,
+                                int64_t timestamp)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "UPDATE sessions SET revoked_at = ? "
+                        "WHERE token_hash = ? AND revoked_at IS NULL;",
+                        -1,
+                        &statement,
+                        NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, timestamp);
+  bindText(statement, 2, tokenHash);
+  const bool ok = sqlite3_step(statement) == SQLITE_DONE;
+  sqlite3_finalize(statement);
+  return ok;
+}
+
+std::vector<UserSummary> ChatStorage::searchUsers(int64_t requesterId,
+                                                  const std::string& query,
+                                                  int limit)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<UserSummary> users;
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT id, username, display_name, avatar_url, status "
+      "FROM users WHERE id <> ? AND status = 'active' "
+      "AND (username LIKE ? ESCAPE '\\' OR display_name LIKE ? ESCAPE '\\') "
+      "ORDER BY username COLLATE NOCASE LIMIT ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return users;
+  }
+  const std::string pattern = "%" + query + "%";
+  sqlite3_bind_int64(statement, 1, requesterId);
+  bindText(statement, 2, pattern);
+  bindText(statement, 3, pattern);
+  sqlite3_bind_int(statement, 4, std::max(1, std::min(limit, 50)));
+  while (sqlite3_step(statement) == SQLITE_ROW)
+  {
+    users.push_back(userSummaryFromStatement(statement));
+  }
+  sqlite3_finalize(statement);
+  return users;
+}
+
+std::vector<UserSummary> ChatStorage::listFriends(int64_t userId)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<UserSummary> users;
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT u.id, u.username, u.display_name, u.avatar_url, u.status "
+      "FROM friendships f JOIN users u ON u.id = "
+      "CASE WHEN f.user_low = ? THEN f.user_high ELSE f.user_low END "
+      "WHERE f.user_low = ? OR f.user_high = ? "
+      "ORDER BY u.username COLLATE NOCASE;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return users;
+  }
+  sqlite3_bind_int64(statement, 1, userId);
+  sqlite3_bind_int64(statement, 2, userId);
+  sqlite3_bind_int64(statement, 3, userId);
+  while (sqlite3_step(statement) == SQLITE_ROW)
+  {
+    users.push_back(userSummaryFromStatement(statement));
+  }
+  sqlite3_finalize(statement);
+  return users;
+}
+
+std::vector<FriendRequest> ChatStorage::listIncomingFriendRequests(
+    int64_t userId)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<FriendRequest> requests;
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT r.id, r.from_user_id, u.username, u.display_name, "
+      "r.to_user_id, recipient.username, r.status, r.created_at "
+      "FROM friend_requests r "
+      "JOIN users u ON u.id = r.from_user_id "
+      "JOIN users recipient ON recipient.id = r.to_user_id "
+      "WHERE r.to_user_id = ? AND r.status = 'pending' "
+      "ORDER BY r.created_at ASC;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return requests;
+  }
+  sqlite3_bind_int64(statement, 1, userId);
+  while (sqlite3_step(statement) == SQLITE_ROW)
+  {
+    FriendRequest request;
+    request.id = sqlite3_column_int64(statement, 0);
+    request.fromUserId = sqlite3_column_int64(statement, 1);
+    request.fromUsername = columnText(statement, 2);
+    request.fromDisplayName = columnText(statement, 3);
+    request.toUserId = sqlite3_column_int64(statement, 4);
+    request.toUsername = columnText(statement, 5);
+    request.status = columnText(statement, 6);
+    request.createdAt = sqlite3_column_int64(statement, 7);
+    requests.push_back(request);
+  }
+  sqlite3_finalize(statement);
+  return requests;
+}
+
+bool ChatStorage::createFriendRequest(int64_t requesterId,
+                                      const std::string& targetUsername,
+                                      int64_t timestamp,
+                                      FriendRequest* request,
+                                      std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* targetStatement = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "SELECT id, username, display_name FROM users "
+                        "WHERE username = ? AND status = 'active';",
+                        -1,
+                        &targetStatement,
+                        NULL) != SQLITE_OK)
+  {
+    *error = "failed to search target user";
+    return false;
+  }
+  bindText(targetStatement, 1, targetUsername);
+  if (sqlite3_step(targetStatement) != SQLITE_ROW)
+  {
+    sqlite3_finalize(targetStatement);
+    *error = "user not found";
+    return false;
+  }
+  const int64_t targetId = sqlite3_column_int64(targetStatement, 0);
+  const std::string canonicalTarget = columnText(targetStatement, 1);
+  sqlite3_finalize(targetStatement);
+
+  if (requesterId == targetId)
+  {
+    *error = "cannot add yourself";
+    return false;
+  }
+  if (userIdsAreFriends(db_, requesterId, targetId))
+  {
+    *error = "users are already friends";
+    return false;
+  }
+
+  sqlite3_stmt* pending = NULL;
+  const char* pendingSql =
+      "SELECT 1 FROM friend_requests WHERE status = 'pending' AND "
+      "((from_user_id = ? AND to_user_id = ?) OR "
+      "(from_user_id = ? AND to_user_id = ?));";
+  if (sqlite3_prepare_v2(db_, pendingSql, -1, &pending, NULL) != SQLITE_OK)
+  {
+    *error = "failed to check friend request";
+    return false;
+  }
+  sqlite3_bind_int64(pending, 1, requesterId);
+  sqlite3_bind_int64(pending, 2, targetId);
+  sqlite3_bind_int64(pending, 3, targetId);
+  sqlite3_bind_int64(pending, 4, requesterId);
+  const bool exists = sqlite3_step(pending) == SQLITE_ROW;
+  sqlite3_finalize(pending);
+  if (exists)
+  {
+    *error = "a pending friend request already exists";
+    return false;
+  }
+
+  sqlite3_stmt* insert = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "INSERT INTO friend_requests(from_user_id, to_user_id, "
+                        "status, created_at) VALUES (?, ?, 'pending', ?);",
+                        -1,
+                        &insert,
+                        NULL) != SQLITE_OK)
+  {
+    *error = "failed to prepare friend request";
+    return false;
+  }
+  sqlite3_bind_int64(insert, 1, requesterId);
+  sqlite3_bind_int64(insert, 2, targetId);
+  sqlite3_bind_int64(insert, 3, timestamp);
+  const bool ok = sqlite3_step(insert) == SQLITE_DONE;
+  sqlite3_finalize(insert);
+  if (!ok)
+  {
+    *error = "failed to create friend request";
+    return false;
+  }
+
+  User requester;
+  const std::string userSql = std::string(kUserSelect) + "WHERE id = ?;";
+  sqlite3_stmt* requesterStatement = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        userSql.c_str(),
+                        -1,
+                        &requesterStatement,
+                        NULL) == SQLITE_OK)
+  {
+    sqlite3_bind_int64(requesterStatement, 1, requesterId);
+    if (sqlite3_step(requesterStatement) == SQLITE_ROW)
+    {
+      requester = userFromStatement(requesterStatement);
+    }
+    sqlite3_finalize(requesterStatement);
+  }
+
+  request->id = sqlite3_last_insert_rowid(db_);
+  request->fromUserId = requesterId;
+  request->fromUsername = requester.username;
+  request->fromDisplayName = requester.displayName;
+  request->toUserId = targetId;
+  request->toUsername = canonicalTarget;
+  request->status = "pending";
+  request->createdAt = timestamp;
+  return true;
+}
+
+bool ChatStorage::respondToFriendRequest(int64_t userId,
+                                         int64_t requestId,
+                                         bool accept,
+                                         int64_t timestamp,
+                                         std::string* peerUsername,
+                                         std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* select = NULL;
+  const char* sql =
+      "SELECT r.from_user_id, r.to_user_id, u.username "
+      "FROM friend_requests r JOIN users u ON u.id = r.from_user_id "
+      "WHERE r.id = ? AND r.to_user_id = ? AND r.status = 'pending';";
+  if (sqlite3_prepare_v2(db_, sql, -1, &select, NULL) != SQLITE_OK)
+  {
+    *error = "failed to load friend request";
+    return false;
+  }
+  sqlite3_bind_int64(select, 1, requestId);
+  sqlite3_bind_int64(select, 2, userId);
+  if (sqlite3_step(select) != SQLITE_ROW)
+  {
+    sqlite3_finalize(select);
+    *error = "pending friend request not found";
+    return false;
+  }
+  const int64_t fromId = sqlite3_column_int64(select, 0);
+  const int64_t toId = sqlite3_column_int64(select, 1);
+  *peerUsername = columnText(select, 2);
+  sqlite3_finalize(select);
+
+  if (!exec("BEGIN IMMEDIATE;"))
+  {
+    *error = "failed to start friend request transaction";
+    return false;
+  }
+
+  sqlite3_stmt* update = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "UPDATE friend_requests SET status = ?, "
+                        "responded_at = ? WHERE id = ? AND status = 'pending';",
+                        -1,
+                        &update,
+                        NULL) != SQLITE_OK)
+  {
+    exec("ROLLBACK;");
+    *error = "failed to update friend request";
+    return false;
+  }
+  bindText(update, 1, accept ? "accepted" : "rejected");
+  sqlite3_bind_int64(update, 2, timestamp);
+  sqlite3_bind_int64(update, 3, requestId);
+  const bool updated = sqlite3_step(update) == SQLITE_DONE &&
+                       sqlite3_changes(db_) == 1;
+  sqlite3_finalize(update);
+  if (!updated)
+  {
+    exec("ROLLBACK;");
+    *error = "friend request changed before it could be updated";
+    return false;
+  }
+
+  if (accept)
+  {
+    sqlite3_stmt* insert = NULL;
+    if (sqlite3_prepare_v2(db_,
+                          "INSERT OR IGNORE INTO friendships"
+                          "(user_low, user_high, created_at) VALUES (?, ?, ?);",
+                          -1,
+                          &insert,
+                          NULL) != SQLITE_OK)
+    {
+      exec("ROLLBACK;");
+      *error = "failed to create friendship";
+      return false;
+    }
+    sqlite3_bind_int64(insert, 1, std::min(fromId, toId));
+    sqlite3_bind_int64(insert, 2, std::max(fromId, toId));
+    sqlite3_bind_int64(insert, 3, timestamp);
+    const bool inserted = sqlite3_step(insert) == SQLITE_DONE;
+    sqlite3_finalize(insert);
+    if (!inserted)
+    {
+      exec("ROLLBACK;");
+      *error = "failed to create friendship";
+      return false;
+    }
+  }
+
+  if (!exec("COMMIT;"))
+  {
+    exec("ROLLBACK;");
+    *error = "failed to commit friend request";
+    return false;
+  }
+  return true;
+}
+
+bool ChatStorage::removeFriend(int64_t userId,
+                               const std::string& peerUsername,
+                               std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* select = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "SELECT id FROM users WHERE username = ?;",
+                        -1,
+                        &select,
+                        NULL) != SQLITE_OK)
+  {
+    *error = "failed to find friend";
+    return false;
+  }
+  bindText(select, 1, peerUsername);
+  if (sqlite3_step(select) != SQLITE_ROW)
+  {
+    sqlite3_finalize(select);
+    *error = "friend not found";
+    return false;
+  }
+  const int64_t peerId = sqlite3_column_int64(select, 0);
+  sqlite3_finalize(select);
+
+  sqlite3_stmt* remove = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "DELETE FROM friendships "
+                        "WHERE user_low = ? AND user_high = ?;",
+                        -1,
+                        &remove,
+                        NULL) != SQLITE_OK)
+  {
+    *error = "failed to prepare friendship removal";
+    return false;
+  }
+  sqlite3_bind_int64(remove, 1, std::min(userId, peerId));
+  sqlite3_bind_int64(remove, 2, std::max(userId, peerId));
+  const bool ok = sqlite3_step(remove) == SQLITE_DONE &&
+                  sqlite3_changes(db_) == 1;
+  sqlite3_finalize(remove);
+  if (!ok)
+  {
+    *error = "friendship not found";
+  }
+  return ok;
+}
+
+bool ChatStorage::areFriends(const std::string& userA,
+                             const std::string& userB)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT a.id, b.id FROM users a, users b "
+      "WHERE a.username = ? AND b.username = ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, userA);
+  bindText(statement, 2, userB);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  const int64_t userAId = found ? sqlite3_column_int64(statement, 0) : 0;
+  const int64_t userBId = found ? sqlite3_column_int64(statement, 1) : 0;
+  sqlite3_finalize(statement);
+  return found && userIdsAreFriends(db_, userAId, userBId);
 }
 
 bool ChatStorage::savePrivateMessage(const std::string& sender,
@@ -143,29 +969,52 @@ bool ChatStorage::savePrivateMessage(const std::string& sender,
                                      int64_t* insertedId)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (db_ == NULL)
-  {
-    return false;
-  }
-
   sqlite3_stmt* statement = NULL;
   const char* sql =
       "INSERT INTO messages "
       "(conversation_type, conversation_id, sender, receiver, room_id, "
-      "content, created_at) "
-      "VALUES (?, ?, ?, ?, NULL, ?, ?);";
+      "content, created_at, message_type, file_id) "
+      "VALUES ('private', ?, ?, ?, NULL, ?, ?, 'text', NULL);";
   if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
   {
     return false;
   }
+  bindText(statement, 1, privateConversationId(sender, receiver));
+  bindText(statement, 2, sender);
+  bindText(statement, 3, receiver);
+  bindText(statement, 4, content);
+  sqlite3_bind_int64(statement, 5, timestamp);
+  const bool ok = sqlite3_step(statement) == SQLITE_DONE;
+  if (ok && insertedId != NULL)
+  {
+    *insertedId = sqlite3_last_insert_rowid(db_);
+  }
+  sqlite3_finalize(statement);
+  return ok;
+}
 
-  bindText(statement, 1, "private");
-  bindText(statement, 2, privateConversationId(sender, receiver));
-  bindText(statement, 3, sender);
-  bindText(statement, 4, receiver);
-  bindText(statement, 5, content);
-  sqlite3_bind_int64(statement, 6, timestamp);
-
+bool ChatStorage::savePrivateFileMessage(const std::string& sender,
+                                         const std::string& receiver,
+                                         const std::string& fileId,
+                                         int64_t timestamp,
+                                         int64_t* insertedId)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "INSERT INTO messages "
+      "(conversation_type, conversation_id, sender, receiver, room_id, "
+      "content, created_at, message_type, file_id) "
+      "VALUES ('private', ?, ?, ?, NULL, '', ?, 'file', ?);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, privateConversationId(sender, receiver));
+  bindText(statement, 2, sender);
+  bindText(statement, 3, receiver);
+  sqlite3_bind_int64(statement, 4, timestamp);
+  bindText(statement, 5, fileId);
   const bool ok = sqlite3_step(statement) == SQLITE_DONE;
   if (ok && insertedId != NULL)
   {
@@ -182,29 +1031,21 @@ bool ChatStorage::saveRoomMessage(const std::string& roomId,
                                   int64_t* insertedId)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (db_ == NULL)
-  {
-    return false;
-  }
-
   sqlite3_stmt* statement = NULL;
   const char* sql =
       "INSERT INTO messages "
       "(conversation_type, conversation_id, sender, receiver, room_id, "
-      "content, created_at) "
-      "VALUES (?, ?, ?, NULL, ?, ?, ?);";
+      "content, created_at, message_type, file_id) "
+      "VALUES ('room', ?, ?, NULL, ?, ?, ?, 'text', NULL);";
   if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
   {
     return false;
   }
-
-  bindText(statement, 1, "room");
-  bindText(statement, 2, roomId);
-  bindText(statement, 3, sender);
-  bindText(statement, 4, roomId);
-  bindText(statement, 5, content);
-  sqlite3_bind_int64(statement, 6, timestamp);
-
+  bindText(statement, 1, roomId);
+  bindText(statement, 2, sender);
+  bindText(statement, 3, roomId);
+  bindText(statement, 4, content);
+  sqlite3_bind_int64(statement, 5, timestamp);
   const bool ok = sqlite3_step(statement) == SQLITE_DONE;
   if (ok && insertedId != NULL)
   {
@@ -222,31 +1063,20 @@ std::vector<Message> ChatStorage::loadPrivateHistory(
 {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Message> messages;
-  if (db_ == NULL)
-  {
-    return messages;
-  }
-
+  const std::string sql =
+      std::string(kMessageSelect) +
+      "WHERE m.conversation_type = 'private' AND m.conversation_id = ? "
+      "AND (? <= 0 OR m.created_at < ?) "
+      "ORDER BY m.created_at DESC, m.id DESC LIMIT ?;";
   sqlite3_stmt* statement = NULL;
-  const char* sql =
-      "SELECT id, conversation_type, conversation_id, sender, receiver, "
-      "room_id, content, created_at "
-      "FROM messages "
-      "WHERE conversation_type = ? AND conversation_id = ? "
-      "AND (? <= 0 OR created_at < ?) "
-      "ORDER BY created_at DESC, id DESC "
-      "LIMIT ?;";
-  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, NULL) != SQLITE_OK)
   {
     return messages;
   }
-
-  bindText(statement, 1, "private");
-  bindText(statement, 2, privateConversationId(userA, userB));
+  bindText(statement, 1, privateConversationId(userA, userB));
+  sqlite3_bind_int64(statement, 2, beforeTimestamp);
   sqlite3_bind_int64(statement, 3, beforeTimestamp);
-  sqlite3_bind_int64(statement, 4, beforeTimestamp);
-  sqlite3_bind_int(statement, 5, sanitizeLimit(limit));
-
+  sqlite3_bind_int(statement, 4, sanitizeLimit(limit));
   while (sqlite3_step(statement) == SQLITE_ROW)
   {
     messages.push_back(messageFromStatement(statement));
@@ -262,31 +1092,20 @@ std::vector<Message> ChatStorage::loadRoomHistory(const std::string& roomId,
 {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Message> messages;
-  if (db_ == NULL)
-  {
-    return messages;
-  }
-
+  const std::string sql =
+      std::string(kMessageSelect) +
+      "WHERE m.conversation_type = 'room' AND m.conversation_id = ? "
+      "AND (? <= 0 OR m.created_at < ?) "
+      "ORDER BY m.created_at DESC, m.id DESC LIMIT ?;";
   sqlite3_stmt* statement = NULL;
-  const char* sql =
-      "SELECT id, conversation_type, conversation_id, sender, receiver, "
-      "room_id, content, created_at "
-      "FROM messages "
-      "WHERE conversation_type = ? AND conversation_id = ? "
-      "AND (? <= 0 OR created_at < ?) "
-      "ORDER BY created_at DESC, id DESC "
-      "LIMIT ?;";
-  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, NULL) != SQLITE_OK)
   {
     return messages;
   }
-
-  bindText(statement, 1, "room");
-  bindText(statement, 2, roomId);
+  bindText(statement, 1, roomId);
+  sqlite3_bind_int64(statement, 2, beforeTimestamp);
   sqlite3_bind_int64(statement, 3, beforeTimestamp);
-  sqlite3_bind_int64(statement, 4, beforeTimestamp);
-  sqlite3_bind_int(statement, 5, sanitizeLimit(limit));
-
+  sqlite3_bind_int(statement, 4, sanitizeLimit(limit));
   while (sqlite3_step(statement) == SQLITE_ROW)
   {
     messages.push_back(messageFromStatement(statement));
@@ -294,6 +1113,59 @@ std::vector<Message> ChatStorage::loadRoomHistory(const std::string& roomId,
   sqlite3_finalize(statement);
   std::reverse(messages.begin(), messages.end());
   return messages;
+}
+
+bool ChatStorage::saveFile(const FileRecord& file, std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "INSERT INTO files(file_id, user_id, original_filename, stored_filename, "
+      "mime_type, size, url, checksum, created_at) "
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    *error = "failed to prepare file metadata";
+    return false;
+  }
+  bindText(statement, 1, file.fileId);
+  sqlite3_bind_int64(statement, 2, file.userId);
+  bindText(statement, 3, file.originalFilename);
+  bindText(statement, 4, file.storedFilename);
+  bindText(statement, 5, file.mimeType);
+  sqlite3_bind_int64(statement, 6, file.size);
+  bindText(statement, 7, file.url);
+  bindText(statement, 8, file.checksum);
+  sqlite3_bind_int64(statement, 9, file.createdAt);
+  const bool ok = sqlite3_step(statement) == SQLITE_DONE;
+  sqlite3_finalize(statement);
+  if (!ok)
+  {
+    *error = "failed to save file metadata";
+  }
+  return ok;
+}
+
+bool ChatStorage::findFile(const std::string& fileId, FileRecord* file)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT f.file_id, f.user_id, u.username, f.original_filename, "
+      "f.stored_filename, f.mime_type, f.size, f.url, f.checksum, f.created_at "
+      "FROM files f JOIN users u ON u.id = f.user_id WHERE f.file_id = ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  bindText(statement, 1, fileId);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  if (found)
+  {
+    *file = fileFromStatement(statement);
+  }
+  sqlite3_finalize(statement);
+  return found;
 }
 
 bool ChatStorage::dumpAllMessagesJson(const std::string& outputPath,
@@ -306,13 +1178,9 @@ bool ChatStorage::dumpAllMessagesJson(const std::string& outputPath,
     return false;
   }
 
+  const std::string sql = std::string(kMessageSelect) + "ORDER BY m.id ASC;";
   sqlite3_stmt* statement = NULL;
-  const char* sql =
-      "SELECT id, conversation_type, conversation_id, sender, receiver, "
-      "room_id, content, created_at "
-      "FROM messages "
-      "ORDER BY id ASC;";
-  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, NULL) != SQLITE_OK)
   {
     *error = sqlite3_errmsg(db_);
     return false;
@@ -336,36 +1204,27 @@ bool ChatStorage::dumpAllMessagesJson(const std::string& outputPath,
       output << ",\n";
     }
     firstMessage = false;
-
     output << "  {";
-    bool firstField = true;
-    writeJsonIntField(output, "id", message.id, &firstField);
-    writeJsonField(output,
-                   "conversation_type",
-                   message.conversationType,
-                   &firstField);
-    writeJsonField(output,
-                   "conversation_id",
-                   message.conversationId,
-                   &firstField);
-    writeJsonField(output, "sender", message.sender, &firstField);
-    writeJsonField(output, "receiver", message.receiver, &firstField);
-    writeJsonField(output, "room_id", message.roomId, &firstField);
-    writeJsonField(output, "content", message.content, &firstField);
-    writeJsonIntField(output, "created_at", message.createdAt, &firstField);
+    bool first = true;
+    writeJsonIntField(output, "id", message.id, &first);
+    writeJsonField(output, "conversation_type", message.conversationType, &first);
+    writeJsonField(output, "conversation_id", message.conversationId, &first);
+    writeJsonField(output, "sender", message.sender, &first);
+    writeJsonField(output, "receiver", message.receiver, &first);
+    writeJsonField(output, "room_id", message.roomId, &first);
+    writeJsonField(output, "content", message.content, &first);
+    writeJsonField(output, "message_type", message.messageType, &first);
+    writeJsonField(output, "file_id", message.fileId, &first);
+    writeJsonIntField(output, "created_at", message.createdAt, &first);
     output << "}";
   }
   output << "\n]\n";
 
   const int status = sqlite3_finalize(statement);
-  if (status != SQLITE_OK)
+  if (status != SQLITE_OK || !output)
   {
-    *error = sqlite3_errmsg(db_);
-    return false;
-  }
-  if (!output)
-  {
-    *error = "failed to write output file";
+    *error = status != SQLITE_OK ? sqlite3_errmsg(db_)
+                                 : "failed to write output file";
     return false;
   }
   return true;
@@ -374,11 +1233,8 @@ bool ChatStorage::dumpAllMessagesJson(const std::string& outputPath,
 std::string ChatStorage::privateConversationId(const std::string& userA,
                                                const std::string& userB)
 {
-  if (userA < userB)
-  {
-    return "private:" + userA + ":" + userB;
-  }
-  return "private:" + userB + ":" + userA;
+  return userA < userB ? "private:" + userA + ":" + userB
+                       : "private:" + userB + ":" + userA;
 }
 
 bool ChatStorage::exec(const char* sql)

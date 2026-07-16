@@ -29,6 +29,8 @@
 namespace
 {
 
+const char* kStressPassword = "chatservice-stress-password";
+
 struct Options
 {
   std::string host;
@@ -258,16 +260,40 @@ bool sendAll(int sockfd, const std::string& data)
   return true;
 }
 
+std::string makeRegisterLine(const std::string& username)
+{
+  chatservice::JsonObject object;
+  object["type"] = "register";
+  object["username"] = username;
+  object["display_name"] = username;
+  object["password"] = kStressPassword;
+  object["sent_at_us"] = std::to_string(chatservice::currentTimeMicros());
+  return chatservice::makeJsonLine(object);
+}
+
 std::string makeLoginLine(const std::string& username)
 {
   chatservice::JsonObject object;
   object["type"] = "login";
   object["username"] = username;
+  object["password"] = kStressPassword;
   object["sent_at_us"] = std::to_string(chatservice::currentTimeMicros());
   return chatservice::makeJsonLine(object);
 }
 
-std::string makePrivateLine(const std::string& username, long long sequence)
+std::string makeRoomControlLine(const std::string& type,
+                                const std::string& room)
+{
+  chatservice::JsonObject object;
+  object["type"] = type;
+  object["room"] = room;
+  object["sent_at_us"] = std::to_string(chatservice::currentTimeMicros());
+  return chatservice::makeJsonLine(object);
+}
+
+std::string makeRoomLine(const std::string& username,
+                         const std::string& room,
+                         long long sequence)
 {
   const int64_t sentAt = chatservice::currentTimeMicros();
   std::ostringstream payload;
@@ -276,8 +302,8 @@ std::string makePrivateLine(const std::string& username, long long sequence)
           << ";sent_at_us=" << sentAt;
 
   chatservice::JsonObject object;
-  object["type"] = "private";
-  object["target"] = username;
+  object["type"] = "room_msg";
+  object["room"] = room;
   object["message"] = payload.str();
   object["sent_at_us"] = std::to_string(sentAt);
   return chatservice::makeJsonLine(object);
@@ -318,7 +344,7 @@ void handleLine(const std::string& line, Metrics* metrics)
     return;
   }
 
-  if (object["type"] != "private")
+  if (object["type"] != "room")
   {
     return;
   }
@@ -336,6 +362,109 @@ void handleLine(const std::string& line, Metrics* metrics)
     metrics->latencySamples.fetch_add(1);
   }
   metrics->messagesReceived.fetch_add(1);
+}
+
+bool takeBufferedLine(std::string* buffer, std::string* line)
+{
+  const std::size_t eol = buffer->find('\n');
+  if (eol == std::string::npos)
+  {
+    return false;
+  }
+  *line = buffer->substr(0, eol);
+  buffer->erase(0, eol + 1);
+  if (!line->empty() && (*line)[line->size() - 1] == '\r')
+  {
+    line->resize(line->size() - 1);
+  }
+  return true;
+}
+
+bool receiveLineUntil(
+    int sockfd,
+    std::string* buffer,
+    const std::chrono::steady_clock::time_point& deadline,
+    std::string* line)
+{
+  while (!takeBufferedLine(buffer, line))
+  {
+    const std::chrono::steady_clock::time_point now =
+        std::chrono::steady_clock::now();
+    if (now >= deadline)
+    {
+      return false;
+    }
+    const long long remainingMicros =
+        std::chrono::duration_cast<std::chrono::microseconds>(deadline - now)
+            .count();
+    struct timeval timeout;
+    timeout.tv_sec = static_cast<long>(remainingMicros / 1000000);
+    timeout.tv_usec = static_cast<long>(remainingMicros % 1000000);
+
+    fd_set readSet;
+    FD_ZERO(&readSet);
+    FD_SET(sockfd, &readSet);
+    const int ready = select(sockfd + 1, &readSet, NULL, NULL, &timeout);
+    if (ready < 0 && errno == EINTR)
+    {
+      continue;
+    }
+    if (ready <= 0)
+    {
+      return false;
+    }
+
+    char temp[4096];
+    const ssize_t received = recv(sockfd, temp, sizeof temp, 0);
+    if (received <= 0)
+    {
+      return false;
+    }
+    buffer->append(temp, static_cast<std::size_t>(received));
+  }
+  return true;
+}
+
+bool waitForLogin(int sockfd, std::string* buffer)
+{
+  const std::chrono::steady_clock::time_point deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  std::string line;
+  while (receiveLineUntil(sockfd, buffer, deadline, &line))
+  {
+    chatservice::JsonObject object;
+    std::string error;
+    if (!chatservice::parseJsonObject(line, &object, &error))
+    {
+      continue;
+    }
+    if (object["type"] == "login_result")
+    {
+      return object["success"] == "true";
+    }
+  }
+  return false;
+}
+
+bool waitForRoomJoin(int sockfd, std::string* buffer)
+{
+  const std::chrono::steady_clock::time_point deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  std::string line;
+  while (receiveLineUntil(sockfd, buffer, deadline, &line))
+  {
+    chatservice::JsonObject object;
+    std::string error;
+    if (!chatservice::parseJsonObject(line, &object, &error))
+    {
+      continue;
+    }
+    if (object["type"] == "ok" && object["message"] == "joined room")
+    {
+      return true;
+    }
+  }
+  return false;
 }
 
 void drainSocket(int sockfd, std::string* buffer, Metrics* metrics)
@@ -385,7 +514,6 @@ void drainSocket(int sockfd, std::string* buffer, Metrics* metrics)
 
 void clientThread(int clientId,
                   const Options& options,
-                  const std::chrono::steady_clock::time_point& endTime,
                   StartGate* gate,
                   Metrics* metrics)
 {
@@ -405,20 +533,29 @@ void clientThread(int clientId,
     return;
   }
 
-  metrics->connectionSuccesses.fetch_add(1);
-
   std::ostringstream userStream;
   userStream << "stress_" << clientId;
   const std::string username = userStream.str();
+  const std::string room = "stress_room_" + std::to_string(clientId);
+  std::string receiveBuffer;
 
-  if (!sendAll(sockfd, makeLoginLine(username)))
+  if (!sendAll(sockfd, makeRegisterLine(username)) ||
+      !sendAll(sockfd, makeLoginLine(username)) ||
+      !waitForLogin(sockfd, &receiveBuffer) ||
+      !sendAll(sockfd, makeRoomControlLine("create_room", room)) ||
+      !sendAll(sockfd, makeRoomControlLine("join", room)) ||
+      !waitForRoomJoin(sockfd, &receiveBuffer))
   {
+    metrics->connectionFailures.fetch_add(1);
     close(sockfd);
     return;
   }
+  metrics->connectionSuccesses.fetch_add(1);
 
+  const std::chrono::steady_clock::time_point endTime =
+      std::chrono::steady_clock::now() +
+      std::chrono::seconds(options.durationSeconds);
   long long sequence = 0;
-  std::string receiveBuffer;
   std::chrono::steady_clock::time_point nextSend =
       std::chrono::steady_clock::now();
 
@@ -428,7 +565,7 @@ void clientThread(int clientId,
         std::chrono::steady_clock::now();
     if (now >= nextSend)
     {
-      if (!sendAll(sockfd, makePrivateLine(username, ++sequence)))
+      if (!sendAll(sockfd, makeRoomLine(username, room, ++sequence)))
       {
         break;
       }
@@ -511,15 +648,11 @@ int main(int argc, char* argv[])
 
   const std::chrono::steady_clock::time_point startTime =
       std::chrono::steady_clock::now();
-  const std::chrono::steady_clock::time_point endTime =
-      startTime + std::chrono::seconds(options.durationSeconds);
-
   for (int i = 0; i < options.clients; ++i)
   {
     threads.push_back(std::thread(clientThread,
                                   i,
                                   std::cref(options),
-                                  std::cref(endTime),
                                   &gate,
                                   &metrics));
   }

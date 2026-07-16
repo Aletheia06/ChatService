@@ -7,6 +7,8 @@
 #include "server/ServerMetrics.h"
 #include "server/ChatStorage.h"
 #include "server/UserManager.h"
+#include "server/services/AuthService.h"
+#include "server/services/FriendService.h"
 
 #include "muduo/net/TcpServer.h"
 
@@ -24,12 +26,36 @@ class ChatServer
   bool initStorage(const std::string& dbPath);
   void start();
 
-  void login(const ChatSessionPtr& session, const std::string& username);
+  void registerUser(const ChatSessionPtr& session,
+                    const std::string& username,
+                    const std::string& displayName,
+                    const std::string& password);
+  void login(const ChatSessionPtr& session,
+             const std::string& username,
+             const std::string& password);
+  void authenticate(const ChatSessionPtr& session,
+                    const std::string& token,
+                    bool validationOnly);
   void logout(const ChatSessionPtr& session, bool notifyClient);
   void sendOnlineUsers(const ChatSessionPtr& session);
+  void sendFriends(const ChatSessionPtr& session);
+  void searchUsers(const ChatSessionPtr& session, const std::string& query);
+  void sendFriendRequests(const ChatSessionPtr& session);
+  void sendFriendRequest(const ChatSessionPtr& session,
+                         const std::string& target);
+  void respondToFriendRequest(const ChatSessionPtr& session,
+                              const std::string& requestId,
+                              bool accept);
+  void removeFriend(const ChatSessionPtr& session,
+                    const std::string& target);
   void sendPrivate(const ChatSessionPtr& session,
                    const std::string& target,
                    const std::string& message);
+  void registerFile(const ChatSessionPtr& session,
+                    const JsonObject& request);
+  void sendFileMessage(const ChatSessionPtr& session,
+                       const std::string& target,
+                       const std::string& fileId);
   void createRoom(const ChatSessionPtr& session, const std::string& room);
   void joinRoom(const ChatSessionPtr& session, const std::string& room);
   void leaveRoom(const ChatSessionPtr& session, const std::string& room);
@@ -55,6 +81,12 @@ class ChatServer
 
   ChatSessionPtr findSession(const muduo::net::TcpConnectionPtr& connection);
   bool requireLoggedIn(const ChatSessionPtr& session, std::string* username);
+  bool bindAuthenticatedSession(const ChatSessionPtr& session,
+                                const User& user,
+                                const std::string& token,
+                                std::string* error);
+  void notifyFriendPresence(const std::string& username, bool online);
+  void sendToUser(const std::string& username, const JsonObject& event);
   int64_t requestLatencyMicros(const JsonObject& request,
                                muduo::Timestamp receiveTime) const;
   void printPerformanceStats();
@@ -65,6 +97,9 @@ class ChatServer
   RoomManager roomManager_;
   CallManager callManager_;
   ChatStorage storage_;
+  AuthService authService_;
+  FriendService friendService_;
+  std::string internalSecret_;
   ServerMetrics metrics_;
 };
 

@@ -1,0 +1,104 @@
+# ChatService JSON-Line Protocol
+
+Every TCP request and response is one JSON object followed by `\n`. The
+WebSocket gateway preserves the same message object without the newline.
+
+## Authentication
+
+- `register` -> `register_result`: `username`, `display_name`, `password`
+- `login` -> `login_result`: `username`, `password`
+- `authenticate` -> `login_result`: `token`
+- `validate_session` -> `session_valid`: internal upload validation
+- `logout` -> `logout_result`
+
+Successful login returns `username`, `display_name`, `token`, `expires_at`,
+and `duplicate_policy`. Passwords are accepted only by registration/login and
+must never appear in logs or responses. WebSocket authentication is bound to
+the connection. HTTP uploads use `Authorization: Bearer <token>`. An abnormal
+disconnect removes only the live connection and keeps the token reusable;
+explicit `logout` revokes the current token. If persistence cannot record the
+revocation, the server returns `error` and intentionally keeps the connection
+authenticated; it never reports logout success while the token remains valid.
+
+## Friends And Presence
+
+- `search_user` -> `search_user_result`
+- `send_friend_request` -> `friend_request_result`
+- `friend_request_received`
+- `friend_requests`
+- `accept_friend_request`
+- `reject_friend_request`
+- `remove_friend`
+- `friends`
+- `friend_online`
+- `friend_offline`
+
+Private messages, private history, files, and video calls require an accepted
+friendship. Presence events are sent only to accepted friends.
+
+## Messages And Files
+
+- `private`
+- `room_msg` -> live `room`
+- `history_private` -> `history_private_result`
+- `history_room` -> `history_room_result`
+- `register_file` -> `file_metadata` (internal gateway request)
+- `file_message`
+- `image_message`
+
+Binary content is never sent over TCP or WebSocket. The browser uploads one
+file to `POST /api/upload`; the gateway validates the session, MIME type, size,
+and generated name, atomically publishes the bytes, then verifies the final
+regular file and byte count before persisting metadata through `register_file`.
+
+`register_file` is not a public client operation. It must contain the same
+`internal_secret` configured as `CHATSERVICE_INTERNAL_SECRET` in the C++
+server and upload gateway. The value must be at least 32 characters, must not
+be committed or logged, and is compared in constant time. A normal user token
+without this gateway credential cannot create file metadata. Clients must use
+`POST /api/upload` instead.
+
+Private/file acknowledgements include `persistence_status: "stored"` and one
+of these `fanout_status` values:
+
+- `attempted`: at least one target connection existed and the server called
+  its asynchronous send operation;
+- `not_attempted_no_connection`: no target connection existed at that moment.
+
+The legacy human-readable messages (`private/file message sent/saved`) remain
+for compatibility, but clients should branch on the structured fields.
+Neither value proves socket delivery, device receipt, or user read status.
+Delivery and read receipts are planned separately.
+
+Live private/file events are currently sent to the recipient's connected
+devices, not echoed to the sender's other devices. All devices can recover the
+persisted record through history. Cross-device live synchronization is a
+later message-lifecycle feature.
+
+At this phase, the gateway's `GET /uploads/<generated-name>` is intentionally
+unauthenticated. The checked-in Nginx template does not expose it. The random
+filename is not an authorization boundary; keep the gateway private and do not
+expose sensitive uploads until the planned authorized download flow exists.
+
+## WebRTC Signaling
+
+- `call_invite`
+- `call_accept`
+- `call_reject`
+- `call_cancel`
+- `call_hangup`
+- `call_timeout`
+- `call_busy`
+- `call_error`
+- `webrtc_offer`
+- `webrtc_answer`
+- `ice_candidate`
+
+Only signaling traverses ChatService. Audio and video remain peer-to-peer
+WebRTC media.
+
+## Compatibility
+
+Username-only login is intentionally no longer accepted because it bypasses
+password authentication. The Qt client and CLI parser were updated together.
+Existing text, room, history, and WebRTC message names remain unchanged.

@@ -1,10 +1,12 @@
 'use strict';
 
+const http = require('node:http');
 const net = require('node:net');
 const { StringDecoder } = require('node:string_decoder');
 const { WebSocket, WebSocketServer } = require('ws');
 
 const config = require('./config');
+const { ensureUploadDirectory, handleHttpRequest } = require('./upload');
 
 let nextConnectionId = 1;
 
@@ -210,21 +212,54 @@ function attachBridge(ws, request) {
 }
 
 const wss = new WebSocketServer({
-  host: config.websocket.host,
-  port: config.websocket.port,
+  noServer: true,
   maxPayload: config.websocket.maxPayloadBytes
 });
 
 wss.on('connection', attachBridge);
 
-wss.on('listening', () => {
+const server = http.createServer((request, response) => {
+  handleHttpRequest(request, response, config).catch((error) => {
+    console.error(`[${timestamp()}] HTTP gateway error: ${error.message}`);
+    if (!response.headersSent) {
+      response.writeHead(500, {
+        'Content-Type': 'application/json; charset=utf-8'
+      });
+    }
+    response.end(JSON.stringify({ error: 'internal gateway error' }));
+  });
+});
+
+server.on('upgrade', (request, socket, head) => {
+  const pathname = new URL(request.url, 'http://localhost').pathname;
+  if (pathname !== '/' && pathname !== '/ws') {
+    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(request, socket, head, (ws) => {
+    wss.emit('connection', ws, request);
+  });
+});
+
+server.on('error', (error) => {
+  console.error(`[${timestamp()}] Gateway server error: ${error.message}`);
+});
+
+async function start() {
+  await ensureUploadDirectory(config);
+  server.listen(config.websocket.port, config.websocket.host, () => {
   console.log(
-    `[${timestamp()}] WebSocket gateway listening on ws://${config.websocket.host}:${config.websocket.port}`
+      `[${timestamp()}] WebSocket/HTTP gateway listening on http://${config.websocket.host}:${config.websocket.port}`
   );
   console.log(
     `[${timestamp()}] Forwarding browser sessions to tcp://${config.tcp.host}:${config.tcp.port}`
   );
-});
+    console.log(
+      `[${timestamp()}] Uploads stored in ${config.http.uploadDir} (limit ${config.http.maxUploadBytes} bytes)`
+    );
+  });
+}
 
 wss.on('error', (error) => {
   console.error(`[${timestamp()}] WebSocket gateway error: ${error.message}`);
@@ -233,6 +268,11 @@ wss.on('error', (error) => {
 process.on('SIGINT', () => {
   console.log(`\n[${timestamp()}] Shutting down WebSocket gateway`);
   wss.close(() => {
-    process.exit(0);
+    server.close(() => process.exit(0));
   });
+});
+
+start().catch((error) => {
+  console.error(`[${timestamp()}] Failed to start gateway: ${error.message}`);
+  process.exit(1);
 });

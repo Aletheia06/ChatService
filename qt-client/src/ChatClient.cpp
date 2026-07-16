@@ -10,6 +10,7 @@
 ChatClient::ChatClient(QObject* parent)
   : QObject(parent),
     socket_(new QTcpSocket(this)),
+    registrationPending_(false),
     loggedIn_(false)
 {
   connect(socket_, &QTcpSocket::connected, this, &ChatClient::onConnected);
@@ -50,10 +51,18 @@ void ChatClient::disconnectFromServer()
   socket_->disconnectFromHost();
 }
 
-void ChatClient::login(const QString& username)
+void ChatClient::registerUser(const QString& username,
+                              const QString& displayName,
+                              const QString& password)
+{
+  registrationPending_ = true;
+  sendLine(Protocol::buildRegister(username, displayName, password));
+}
+
+void ChatClient::login(const QString& username, const QString& password)
 {
   pendingLoginUsername_ = username;
-  sendLine(Protocol::buildLogin(username));
+  sendLine(Protocol::buildLogin(username, password));
 }
 
 void ChatClient::logout()
@@ -172,6 +181,42 @@ void ChatClient::handleObject(const QJsonObject& object)
 {
   const QString type = Protocol::stringValue(object, "type");
 
+  if (type == "register_result")
+  {
+    registrationPending_ = false;
+    if (Protocol::stringValue(object, "success") == "true")
+    {
+      emit registrationSucceeded();
+    }
+    else
+    {
+      emit registrationFailed(Protocol::stringValue(object, "message"));
+    }
+    return;
+  }
+
+  if (type == "login_result")
+  {
+    if (Protocol::stringValue(object, "success") != "true")
+    {
+      pendingLoginUsername_.clear();
+      emit loginFailed(Protocol::stringValue(object, "message"));
+      return;
+    }
+    currentUsername_ = Protocol::stringValue(object, "username");
+    pendingLoginUsername_.clear();
+    loggedIn_ = true;
+    emit loginSucceeded(currentUsername_);
+    return;
+  }
+
+  if (type == "logout_result")
+  {
+    resetLoginState();
+    emit infoMessage("logged out");
+    return;
+  }
+
   if (type == "ok")
   {
     const QString message = Protocol::stringValue(object, "message");
@@ -197,6 +242,11 @@ void ChatClient::handleObject(const QJsonObject& object)
   if (type == "error")
   {
     const QString message = Protocol::stringValue(object, "message");
+    if (registrationPending_)
+    {
+      registrationPending_ = false;
+      emit registrationFailed(message);
+    }
     if (!pendingLoginUsername_.isEmpty() && !loggedIn_)
     {
       pendingLoginUsername_.clear();
@@ -281,6 +331,7 @@ void ChatClient::handleUsers(const QString& users)
 void ChatClient::resetLoginState()
 {
   pendingLoginUsername_.clear();
+  registrationPending_ = false;
   currentUsername_.clear();
   loggedIn_ = false;
 }

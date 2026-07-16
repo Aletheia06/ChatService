@@ -16,6 +16,16 @@
           <input id="usernameInput" type="text" placeholder="alice" autocomplete="username" maxlength="32">
         </label>
 
+        <label class="form-row">
+          <span>Display name</span>
+          <input id="displayNameInput" type="text" placeholder="Alice" autocomplete="name" maxlength="64">
+        </label>
+
+        <label class="form-row">
+          <span>Password</span>
+          <input id="passwordInput" type="password" autocomplete="current-password" minlength="8" maxlength="128">
+        </label>
+
         <div id="advancedPanel" class="advanced-panel" hidden>
           <label class="form-row">
             <span>Gateway</span>
@@ -25,6 +35,7 @@
 
         <div class="login-actions">
           <button id="advancedButton" class="secondary-button" type="button" aria-expanded="false">Advanced Settings</button>
+          <button id="registerButton" class="secondary-button" type="button">Register</button>
           <button id="loginButton" type="submit">Login</button>
         </div>
 
@@ -38,12 +49,20 @@
           <h2 class="section-label">Current User</h2>
           <div id="currentUserLabel" class="current-user"></div>
           <div id="connectionStatus" class="connection-status disconnected">Disconnected</div>
+          <button id="logoutButton" class="secondary-button wide-button" type="button">Logout</button>
         </section>
 
         <section class="sidebar-section list-section online-section">
-          <h2 class="section-label">Online Users</h2>
-          <div id="usersList" class="qt-list" role="listbox" aria-label="Online Users"></div>
-          <button id="refreshUsersButton" class="secondary-button wide-button" type="button">Refresh Users</button>
+          <h2 class="section-label">Friends</h2>
+          <div id="usersList" class="qt-list" role="listbox" aria-label="Friends"></div>
+          <button id="refreshUsersButton" class="secondary-button wide-button" type="button">Refresh Friends</button>
+          <div class="friend-search-row">
+            <input id="friendSearchInput" type="search" placeholder="Search username">
+            <button id="friendSearchButton" class="secondary-button" type="button">Search</button>
+          </div>
+          <div id="friendSearchResults" class="friend-tools-list"></div>
+          <h3 class="mini-label">Pending requests</h3>
+          <div id="friendRequestsList" class="friend-tools-list"></div>
         </section>
 
         <section class="sidebar-section list-section rooms-section">
@@ -65,6 +84,8 @@
         <section id="messages" class="message-scroll" aria-live="polite"></section>
         <form id="messageForm" class="message-input-row">
           <input id="messageInput" type="text" placeholder="Type a message..." autocomplete="off" disabled>
+          <input id="fileInput" class="file-input" type="file" disabled>
+          <button id="uploadButton" class="secondary-button" type="button" disabled>Send File</button>
           <button id="sendButton" type="submit" disabled>Send</button>
         </form>
         <div id="actionStatus" class="status-pill action-status">Select a conversation.</div>
@@ -121,6 +142,8 @@
       </section>
     </div>
 
+    <script src="api/protocol.js"></script>
+    <script src="api/upload.js"></script>
     <script src="webrtc.js"></script>
     <script src="app.js"></script>
   </body>

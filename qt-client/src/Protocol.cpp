@@ -27,10 +27,22 @@ QJsonObject baseObject(const QString& type)
 namespace Protocol
 {
 
-QByteArray buildLogin(const QString& username)
+QByteArray buildRegister(const QString& username,
+                         const QString& displayName,
+                         const QString& password)
+{
+  QJsonObject object = baseObject("register");
+  object.insert("username", username);
+  object.insert("display_name", displayName);
+  object.insert("password", password);
+  return buildLine(object);
+}
+
+QByteArray buildLogin(const QString& username, const QString& password)
 {
   QJsonObject object = baseObject("login");
   object.insert("username", username);
+  object.insert("password", password);
   return buildLine(object);
 }
 

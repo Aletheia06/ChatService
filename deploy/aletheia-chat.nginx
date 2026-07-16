@@ -21,6 +21,11 @@ server {
         proxy_send_timeout 3600s;
     }
 
+    # Upload and download routes are intentionally absent in phase 1.
+    # The current gateway download endpoint is public-by-URL and is validated
+    # only by direct loopback staging tests. Add externally reachable routes
+    # only after authenticated downloads have passed their later phase review.
+
     listen [::]:443 ssl ipv6only=on;
     listen 443 ssl;
     ssl_certificate /etc/letsencrypt/live/aletheia6.top/fullchain.pem;

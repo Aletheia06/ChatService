@@ -47,11 +47,22 @@ int main()
   }
 
   std::string line;
-  if (!chatservice::buildRequestFromCommand("LOGIN alice", &line, &error) ||
+  if (!chatservice::buildRequestFromCommand(
+          "LOGIN alice password123", &line, &error) ||
       !parseLine(line, &object) ||
       object["type"] != "login" ||
       object["username"] != "alice" ||
+      object["password"] != "password123" ||
       object["sent_at_us"].empty())
+  {
+    return 1;
+  }
+
+  if (!chatservice::buildRequestFromCommand(
+          "REGISTER bob password123 Bob Smith", &line, &error) ||
+      !parseLine(line, &object) ||
+      object["type"] != "register" ||
+      object["display_name"] != "Bob Smith")
   {
     return 1;
   }

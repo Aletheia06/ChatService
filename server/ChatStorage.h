@@ -13,6 +13,55 @@ struct sqlite3;
 namespace chatservice
 {
 
+struct User
+{
+  int64_t id;
+  std::string username;
+  std::string displayName;
+  std::string passwordHash;
+  std::string avatarUrl;
+  int64_t createdAt;
+  int64_t updatedAt;
+  int64_t lastLoginAt;
+  std::string status;
+  std::string bio;
+};
+
+struct UserSummary
+{
+  int64_t id;
+  std::string username;
+  std::string displayName;
+  std::string avatarUrl;
+  std::string status;
+};
+
+struct FriendRequest
+{
+  int64_t id;
+  int64_t fromUserId;
+  std::string fromUsername;
+  std::string fromDisplayName;
+  int64_t toUserId;
+  std::string toUsername;
+  std::string status;
+  int64_t createdAt;
+};
+
+struct FileRecord
+{
+  std::string fileId;
+  int64_t userId;
+  std::string uploader;
+  std::string originalFilename;
+  std::string storedFilename;
+  std::string mimeType;
+  int64_t size;
+  std::string url;
+  std::string checksum;
+  int64_t createdAt;
+};
+
 struct Message
 {
   int64_t id;
@@ -23,6 +72,9 @@ struct Message
   std::string roomId;
   std::string content;
   int64_t createdAt;
+  std::string messageType;
+  std::string fileId;
+  FileRecord file;
 };
 
 class ChatStorage
@@ -33,11 +85,56 @@ class ChatStorage
 
   bool init(const std::string& dbPath);
 
+  bool createUser(const std::string& username,
+                  const std::string& displayName,
+                  const std::string& passwordHash,
+                  int64_t timestamp,
+                  User* user,
+                  std::string* error);
+  bool findUserByUsername(const std::string& username, User* user);
+  bool findUserById(int64_t userId, User* user);
+  bool updateLastLogin(int64_t userId, int64_t timestamp);
+
+  bool createSession(int64_t userId,
+                     const std::string& tokenHash,
+                     int64_t createdAt,
+                     int64_t expiresAt);
+  bool validateSession(const std::string& tokenHash,
+                       int64_t now,
+                       User* user);
+  bool revokeSession(const std::string& tokenHash, int64_t timestamp);
+
+  std::vector<UserSummary> searchUsers(int64_t requesterId,
+                                       const std::string& query,
+                                       int limit);
+  std::vector<UserSummary> listFriends(int64_t userId);
+  std::vector<FriendRequest> listIncomingFriendRequests(int64_t userId);
+  bool createFriendRequest(int64_t requesterId,
+                           const std::string& targetUsername,
+                           int64_t timestamp,
+                           FriendRequest* request,
+                           std::string* error);
+  bool respondToFriendRequest(int64_t userId,
+                              int64_t requestId,
+                              bool accept,
+                              int64_t timestamp,
+                              std::string* peerUsername,
+                              std::string* error);
+  bool removeFriend(int64_t userId,
+                    const std::string& peerUsername,
+                    std::string* error);
+  bool areFriends(const std::string& userA, const std::string& userB);
+
   bool savePrivateMessage(const std::string& sender,
                           const std::string& receiver,
                           const std::string& content,
                           int64_t timestamp,
                           int64_t* insertedId = NULL);
+  bool savePrivateFileMessage(const std::string& sender,
+                              const std::string& receiver,
+                              const std::string& fileId,
+                              int64_t timestamp,
+                              int64_t* insertedId = NULL);
 
   bool saveRoomMessage(const std::string& roomId,
                        const std::string& sender,
@@ -57,11 +154,16 @@ class ChatStorage
   bool dumpAllMessagesJson(const std::string& outputPath,
                            std::string* error);
 
+  bool saveFile(const FileRecord& file, std::string* error);
+  bool findFile(const std::string& fileId, FileRecord* file);
+
   static std::string privateConversationId(const std::string& userA,
                                            const std::string& userB);
 
  private:
   bool exec(const char* sql);
+  bool migrate();
+  bool columnExists(const char* table, const char* column);
   void close();
 
   sqlite3* db_;

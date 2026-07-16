@@ -1,15 +1,18 @@
 # Qt Chat GUI Client
 
-This directory contains a native Qt6 Widgets desktop client for the existing muduo chat server. It connects to `47.109.187.23:8888` by default and uses the same line-delimited JSON protocol as the CLI client.
+This directory contains a native Qt6 Widgets desktop client for ChatService. It
+uses the same line-delimited JSON protocol as the CLI client.
 
 ## Features
 
-- Login with username only for normal use.
+- Register an account and log in with username/password.
 - Edit host and port through Advanced Settings when needed.
 - Refresh online users.
 - Keep private chats in separate conversation views.
 - Create, join, leave, and use chat rooms.
 - Keep each room in its own conversation view.
+- Continue text chat with accepted friends. Friend management and file sending
+  are web-first in this pass.
 - Show unread counts for conversations that receive messages in the background.
 - Load private and room history from the server the first time a conversation is opened.
 - Automatically join rooms created by this GUI client.
@@ -89,7 +92,9 @@ This is intentionally separate from the server bind host in `common/Config.h`.
 
 Every outgoing message is one JSON object followed by `\n`. The GUI uses `QTcpSocket`, keeps incomplete data in an internal buffer, and parses each completed line independently.
 
-The server sends `{"type":"ok","message":"connected"}` immediately after TCP connection. The GUI treats that only as connection information. It opens the main chat window only after receiving an `ok` response whose message starts with `logged in as `.
+The server sends `{"type":"ok","message":"connected"}` immediately after TCP
+connection. The GUI treats that only as connection information. It opens the
+main chat window after a successful `login_result`.
 
 When a private or room conversation is opened for the first time, the GUI sends `history_private` or `history_room` with a default limit of 50. Server history responses contain a `messages` array. Live events and history entries include database ids when they come from the SQLite-backed server, and the client uses those ids to avoid duplicate rendering.
 

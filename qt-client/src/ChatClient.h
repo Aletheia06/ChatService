@@ -23,7 +23,10 @@ class ChatClient : public QObject
  public slots:
   void connectToServer(const QString& host, quint16 port);
   void disconnectFromServer();
-  void login(const QString& username);
+  void registerUser(const QString& username,
+                    const QString& displayName,
+                    const QString& password);
+  void login(const QString& username, const QString& password);
   void logout();
   void requestUsers();
   void sendPrivateMessage(const QString& target, const QString& message);
@@ -40,6 +43,8 @@ class ChatClient : public QObject
   void connectionError(const QString& message);
   void loginSucceeded(const QString& username);
   void loginFailed(const QString& message);
+  void registrationSucceeded();
+  void registrationFailed(const QString& message);
   void infoMessage(const QString& message);
   void errorMessage(const QString& message);
   void usersUpdated(const QStringList& users);
@@ -64,6 +69,7 @@ class ChatClient : public QObject
   QTcpSocket* socket_;
   QByteArray buffer_;
   QString pendingLoginUsername_;
+  bool registrationPending_;
   QString currentUsername_;
   bool loggedIn_;
 };

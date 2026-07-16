@@ -31,9 +31,24 @@ void ChatSession::handleRequest(const JsonObject& request)
 {
   const std::string type = fieldOrEmpty(request, "type");
 
-  if (type == "login")
+  if (type == "register")
   {
-    server_->login(shared_from_this(), fieldOrEmpty(request, "username"));
+    server_->registerUser(shared_from_this(),
+                          fieldOrEmpty(request, "username"),
+                          fieldOrEmpty(request, "display_name"),
+                          fieldOrEmpty(request, "password"));
+  }
+  else if (type == "login")
+  {
+    server_->login(shared_from_this(),
+                   fieldOrEmpty(request, "username"),
+                   fieldOrEmpty(request, "password"));
+  }
+  else if (type == "authenticate" || type == "validate_session")
+  {
+    server_->authenticate(shared_from_this(),
+                          fieldOrEmpty(request, "token"),
+                          type == "validate_session");
   }
   else if (type == "logout")
   {
@@ -42,6 +57,36 @@ void ChatSession::handleRequest(const JsonObject& request)
   else if (type == "users")
   {
     server_->sendOnlineUsers(shared_from_this());
+  }
+  else if (type == "friends")
+  {
+    server_->sendFriends(shared_from_this());
+  }
+  else if (type == "search_user")
+  {
+    server_->searchUsers(shared_from_this(), fieldOrEmpty(request, "query"));
+  }
+  else if (type == "friend_requests")
+  {
+    server_->sendFriendRequests(shared_from_this());
+  }
+  else if (type == "send_friend_request")
+  {
+    server_->sendFriendRequest(shared_from_this(),
+                               fieldOrEmpty(request, "target"));
+  }
+  else if (type == "accept_friend_request" ||
+           type == "reject_friend_request")
+  {
+    server_->respondToFriendRequest(
+        shared_from_this(),
+        fieldOrEmpty(request, "request_id"),
+        type == "accept_friend_request");
+  }
+  else if (type == "remove_friend")
+  {
+    server_->removeFriend(shared_from_this(),
+                          fieldOrEmpty(request, "target"));
   }
   else if (type == "private")
   {
@@ -66,6 +111,16 @@ void ChatSession::handleRequest(const JsonObject& request)
     server_->sendRoomMessage(shared_from_this(),
                              fieldOrEmpty(request, "room"),
                              fieldOrEmpty(request, "message"));
+  }
+  else if (type == "register_file")
+  {
+    server_->registerFile(shared_from_this(), request);
+  }
+  else if (type == "file_message" || type == "image_message")
+  {
+    server_->sendFileMessage(shared_from_this(),
+                             fieldOrEmpty(request, "target"),
+                             fieldOrEmpty(request, "file_id"));
   }
   else if (type == "history_private")
   {
@@ -133,16 +188,25 @@ std::string ChatSession::username() const
   return username_;
 }
 
-void ChatSession::setUsername(const std::string& username)
+std::string ChatSession::sessionToken() const
+{
+  muduo::MutexLockGuard lock(mutex_);
+  return sessionToken_;
+}
+
+void ChatSession::setAuthenticated(const std::string& username,
+                                   const std::string& sessionToken)
 {
   muduo::MutexLockGuard lock(mutex_);
   username_ = username;
+  sessionToken_ = sessionToken;
 }
 
-void ChatSession::clearUsername()
+void ChatSession::clearAuthentication()
 {
   muduo::MutexLockGuard lock(mutex_);
   username_.clear();
+  sessionToken_.clear();
 }
 
 }  // namespace chatservice

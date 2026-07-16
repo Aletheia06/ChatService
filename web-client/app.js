@@ -1,26 +1,6 @@
 'use strict';
 
-const SERVER_TYPES = {
-  OK: 'ok',
-  ERROR: 'error',
-  USERS: 'users',
-  PRIVATE: 'private',
-  ROOM: 'room',
-  HISTORY_PRIVATE: 'history_private_result',
-  HISTORY_ROOM: 'history_room_result',
-  GATEWAY_ERROR: 'gateway_error',
-  CALL_INVITE: 'call_invite',
-  CALL_ACCEPT: 'call_accept',
-  CALL_REJECT: 'call_reject',
-  CALL_BUSY: 'call_busy',
-  CALL_CANCEL: 'call_cancel',
-  CALL_HANGUP: 'call_hangup',
-  CALL_TIMEOUT: 'call_timeout',
-  CALL_ERROR: 'call_error',
-  WEBRTC_OFFER: 'webrtc_offer',
-  WEBRTC_ANSWER: 'webrtc_answer',
-  ICE_CANDIDATE: 'ice_candidate'
-};
+const { SERVER_TYPES } = window.ChatProtocol;
 
 const CALL_MESSAGE_TYPES = new Set([
   SERVER_TYPES.CALL_INVITE,
@@ -61,9 +41,14 @@ const state = {
   ws: null,
   username: '',
   pendingUsername: '',
+  pendingPassword: '',
+  pendingAuthMode: 'login',
+  token: '',
   loggedIn: false,
   current: null,
   users: new Set(),
+  friendPresence: new Map(),
+  friendRequests: [],
   rooms: new Set(),
   conversations: new Map(),
   pendingRoomAction: null,
@@ -84,15 +69,23 @@ const elements = {
   mainView: document.getElementById('mainView'),
   loginForm: document.getElementById('loginForm'),
   usernameInput: document.getElementById('usernameInput'),
+  displayNameInput: document.getElementById('displayNameInput'),
+  passwordInput: document.getElementById('passwordInput'),
   gatewayUrl: document.getElementById('gatewayUrl'),
   advancedButton: document.getElementById('advancedButton'),
   advancedPanel: document.getElementById('advancedPanel'),
   loginButton: document.getElementById('loginButton'),
+  registerButton: document.getElementById('registerButton'),
   loginStatus: document.getElementById('loginStatus'),
   currentUserLabel: document.getElementById('currentUserLabel'),
   connectionStatus: document.getElementById('connectionStatus'),
+  logoutButton: document.getElementById('logoutButton'),
   usersList: document.getElementById('usersList'),
   refreshUsersButton: document.getElementById('refreshUsersButton'),
+  friendSearchInput: document.getElementById('friendSearchInput'),
+  friendSearchButton: document.getElementById('friendSearchButton'),
+  friendSearchResults: document.getElementById('friendSearchResults'),
+  friendRequestsList: document.getElementById('friendRequestsList'),
   roomsList: document.getElementById('roomsList'),
   createRoomButton: document.getElementById('createRoomButton'),
   joinRoomButton: document.getElementById('joinRoomButton'),
@@ -102,6 +95,8 @@ const elements = {
   messages: document.getElementById('messages'),
   messageForm: document.getElementById('messageForm'),
   messageInput: document.getElementById('messageInput'),
+  fileInput: document.getElementById('fileInput'),
+  uploadButton: document.getElementById('uploadButton'),
   sendButton: document.getElementById('sendButton'),
   actionStatus: document.getElementById('actionStatus'),
   roomDialog: document.getElementById('roomDialog'),
@@ -137,6 +132,19 @@ function defaultGatewayUrl() {
   return 'ws://localhost:9000';
 }
 
+function defaultUploadUrl() {
+  const gateway = new URL(elements.gatewayUrl.value || defaultGatewayUrl());
+  if ((window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+      gateway.host === window.location.host) {
+    return `${window.location.origin}/api/upload`;
+  }
+  gateway.protocol = gateway.protocol === 'wss:' ? 'https:' : 'http:';
+  gateway.pathname = '/api/upload';
+  gateway.search = '';
+  gateway.hash = '';
+  return gateway.toString();
+}
+
 function setLoginStatus(text, isError = false) {
   elements.loginStatus.textContent = text;
   elements.loginStatus.classList.toggle('error', isError);
@@ -154,8 +162,11 @@ function setActionStatus(text, isError = false) {
 
 function setLoginEnabled(enabled) {
   elements.loginButton.disabled = !enabled;
+  elements.registerButton.disabled = !enabled;
   elements.advancedButton.disabled = !enabled;
   elements.usernameInput.disabled = !enabled;
+  elements.displayNameInput.disabled = !enabled;
+  elements.passwordInput.disabled = !enabled;
   elements.gatewayUrl.disabled = !enabled;
 }
 
@@ -209,7 +220,8 @@ function recentLabel(conversation) {
 function userItemText(username) {
   const conversation = state.conversations.get(conversationKey(CONVERSATION.PRIVATE, username));
   const prefix = conversation && conversation.unreadCount > 0 ? `(${conversation.unreadCount}) ` : '';
-  return `${prefix}@ ${username}`;
+  const online = state.friendPresence.get(username) === true;
+  return `${prefix}${online ? '●' : '○'} @ ${username}`;
 }
 
 function roomItemText(room) {
@@ -232,6 +244,9 @@ function setMainControls() {
   const canChat = state.loggedIn && state.current !== null;
   elements.messageInput.disabled = !canChat;
   elements.sendButton.disabled = !canChat;
+  const canUpload = canChat && state.current.type === CONVERSATION.PRIVATE;
+  elements.fileInput.disabled = !canUpload;
+  elements.uploadButton.disabled = !canUpload;
   elements.refreshUsersButton.disabled = !state.loggedIn;
   elements.createRoomButton.disabled = !state.loggedIn;
   elements.joinRoomButton.disabled = !state.loggedIn;
@@ -297,12 +312,61 @@ function renderUsers() {
     callButton.type = 'button';
     callButton.className = 'video-call-button';
     callButton.textContent = 'Video Call';
-    callButton.disabled = !state.loggedIn || callBusy || username === state.username;
-    callButton.title = callBusy ? 'Finish the current call first' : `Call ${username}`;
+    const online = state.friendPresence.get(username) === true;
+    callButton.disabled = !state.loggedIn || !online || callBusy || username === state.username;
+    callButton.title = !online
+      ? `${username} is offline`
+      : (callBusy ? 'Finish the current call first' : `Call ${username}`);
     callButton.addEventListener('click', () => startVideoCall(username));
 
     row.append(chatButton, callButton);
     elements.usersList.appendChild(row);
+  }
+}
+
+function renderFriendSearchResults(users = []) {
+  elements.friendSearchResults.innerHTML = '';
+  for (const user of users) {
+    const row = document.createElement('div');
+    row.className = 'friend-tool-row';
+    const label = document.createElement('span');
+    label.textContent = `${user.online ? '●' : '○'} ${user.display_name || user.username} (@${user.username})`;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary-button compact-button';
+    button.textContent = user.is_friend ? 'Friends' : 'Add';
+    button.disabled = Boolean(user.is_friend);
+    button.addEventListener('click', () => {
+      sendMessage('send_friend_request', { target: user.username });
+      button.disabled = true;
+      button.textContent = 'Sent';
+    });
+    row.append(label, button);
+    elements.friendSearchResults.appendChild(row);
+  }
+}
+
+function renderFriendRequests() {
+  elements.friendRequestsList.innerHTML = '';
+  for (const request of state.friendRequests) {
+    const row = document.createElement('div');
+    row.className = 'friend-tool-row';
+    const label = document.createElement('span');
+    label.textContent = request.from_display_name || request.from_username;
+    const actions = document.createElement('div');
+    actions.className = 'friend-request-actions';
+    for (const [action, text] of [['accept_friend_request', 'Accept'], ['reject_friend_request', 'Reject']]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'secondary-button compact-button';
+      button.textContent = text;
+      button.addEventListener('click', () => {
+        sendMessage(action, { request_id: request.request_id });
+      });
+      actions.appendChild(button);
+    }
+    row.append(label, actions);
+    elements.friendRequestsList.appendChild(row);
   }
 }
 
@@ -376,7 +440,26 @@ function appendBubble(message) {
 
   const text = document.createElement('div');
   text.className = 'message-text';
-  text.textContent = message.content || '';
+  if (message.file) {
+    const link = document.createElement('a');
+    link.href = message.file.url;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.download = message.file.originalFilename || '';
+    if (message.file.mimeType && message.file.mimeType.startsWith('image/')) {
+      const image = document.createElement('img');
+      image.className = 'message-image';
+      image.src = message.file.url;
+      image.alt = message.file.originalFilename || 'Shared image';
+      link.appendChild(image);
+    } else {
+      link.className = 'file-download';
+      link.textContent = `Download ${message.file.originalFilename || 'file'} (${formatFileSize(message.file.size)})`;
+    }
+    text.appendChild(link);
+  } else {
+    text.textContent = message.content || '';
+  }
 
   const time = document.createElement('div');
   time.className = 'message-time';
@@ -385,6 +468,17 @@ function appendBubble(message) {
   bubble.append(sender, text, time);
   row.appendChild(bubble);
   elements.messages.appendChild(row);
+}
+
+function formatFileSize(size) {
+  const bytes = Number(size || 0);
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function refreshAllLists() {
@@ -602,6 +696,7 @@ function callReasonMessage(reason) {
     target_busy: 'User is busy',
     caller_busy: 'You are already busy',
     target_offline: 'User is offline',
+    friendship_required: 'Video calls are limited to accepted friends',
     peer_disconnected: 'The other user disconnected',
     media_unavailable: 'The other user could not access camera or microphone',
     timeout: 'Call timed out',
@@ -899,7 +994,7 @@ function selectConversation(type, id) {
   elements.messageInput.focus();
 }
 
-function connectAndLogin(username) {
+function connectAndLogin(username, password, mode = 'login', token = '') {
   const gateway = elements.gatewayUrl.value.trim();
   if (!gateway) {
     setLoginStatus('Gateway is required.', true);
@@ -907,6 +1002,8 @@ function connectAndLogin(username) {
   }
 
   state.pendingUsername = username;
+  state.pendingPassword = password;
+  state.pendingAuthMode = mode;
   setLoginEnabled(false);
   setLoginStatus('Connecting...');
 
@@ -918,8 +1015,23 @@ function connectAndLogin(username) {
   state.ws = new WebSocket(gateway);
 
   state.ws.addEventListener('open', () => {
-    setLoginStatus('Connected. Logging in...');
-    sendMessage('login', { username: state.pendingUsername });
+    if (state.pendingAuthMode === 'register') {
+      setLoginStatus('Connected. Registering...');
+      sendMessage('register', {
+        username: state.pendingUsername,
+        display_name: elements.displayNameInput.value.trim() || state.pendingUsername,
+        password: state.pendingPassword
+      });
+    } else if (state.pendingAuthMode === 'authenticate') {
+      setLoginStatus('Restoring session...');
+      sendMessage('authenticate', { token });
+    } else {
+      setLoginStatus('Connected. Logging in...');
+      sendMessage('login', {
+        username: state.pendingUsername,
+        password: state.pendingPassword
+      });
+    }
   });
 
   state.ws.addEventListener('message', (event) => {
@@ -937,6 +1049,7 @@ function connectAndLogin(username) {
     const wasLoggedIn = state.loggedIn;
     state.loggedIn = false;
     state.pendingUsername = '';
+    state.pendingPassword = '';
     if (hasCurrentCall()) {
       finishCall('Disconnected from server. The call was ended.', true);
     } else {
@@ -962,16 +1075,36 @@ function handleLoginSubmit(event) {
   event.preventDefault();
 
   const username = elements.usernameInput.value.trim();
+  const password = elements.passwordInput.value;
   if (!username) {
     setLoginStatus('Username is required.', true);
     return;
   }
+  if (password.length < 8) {
+    setLoginStatus('Password must contain at least 8 characters.', true);
+    return;
+  }
 
-  connectAndLogin(username);
+  connectAndLogin(username, password, 'login');
 }
 
-function showMainWindow(username) {
+function handleRegisterClick() {
+  const username = elements.usernameInput.value.trim();
+  const password = elements.passwordInput.value;
+  if (!username || password.length < 8) {
+    setLoginStatus('Username and a password of at least 8 characters are required.', true);
+    return;
+  }
+  connectAndLogin(username, password, 'register');
+}
+
+function showMainWindow(username, token = '') {
   state.username = username;
+  if (token) {
+    state.token = token;
+    window.sessionStorage.setItem('chatservice_token', token);
+    window.sessionStorage.setItem('chatservice_gateway', elements.gatewayUrl.value.trim());
+  }
   state.loggedIn = true;
   state.pendingUsername = '';
   document.title = `Chat Client - ${username}`;
@@ -981,7 +1114,8 @@ function showMainWindow(username) {
   setConnectionStatus('Connected', 'connected');
   setActionStatus(`Connected as ${username}`);
   setMainControls();
-  sendMessage('users');
+  sendMessage('friends');
+  sendMessage('friend_requests');
 }
 
 function handleLoginOrMainError(message) {
@@ -998,6 +1132,34 @@ function handleServerMessage(message) {
 
   if (CALL_MESSAGE_TYPES.has(type)) {
     handleCallProtocolMessage(message);
+    return;
+  }
+
+  if (type === SERVER_TYPES.REGISTER_RESULT) {
+    if (message.success !== 'true') {
+      handleLoginOrMainError(message.message || 'Registration failed');
+      return;
+    }
+    state.pendingAuthMode = 'login';
+    setLoginStatus('Registration succeeded. Logging in...');
+    sendMessage('login', {
+      username: state.pendingUsername,
+      password: state.pendingPassword
+    });
+    return;
+  }
+
+  if (type === SERVER_TYPES.LOGIN_RESULT) {
+    if (message.success !== 'true') {
+      handleLoginOrMainError(message.message || 'Login failed');
+      return;
+    }
+    showMainWindow(message.username, message.token || state.token);
+    return;
+  }
+
+  if (type === SERVER_TYPES.LOGOUT_RESULT) {
+    finishLogout();
     return;
   }
 
@@ -1018,8 +1180,49 @@ function handleServerMessage(message) {
     return;
   }
 
+  if (type === SERVER_TYPES.FRIENDS) {
+    handleFriends(message.friends);
+    return;
+  }
+
+  if (type === SERVER_TYPES.FRIEND_REQUESTS) {
+    state.friendRequests = Array.isArray(message.requests) ? message.requests : [];
+    renderFriendRequests();
+    return;
+  }
+
+  if (type === SERVER_TYPES.FRIEND_REQUEST_RECEIVED) {
+    state.friendRequests.push(message);
+    renderFriendRequests();
+    setActionStatus(`Friend request from ${message.from_username}.`);
+    return;
+  }
+
+  if (type === SERVER_TYPES.FRIEND_REQUEST_RESULT) {
+    sendMessage('friends');
+    sendMessage('friend_requests');
+    setActionStatus(`Friend request ${message.action || 'updated'}.`);
+    return;
+  }
+
+  if (type === SERVER_TYPES.SEARCH_USER_RESULT) {
+    renderFriendSearchResults(Array.isArray(message.users) ? message.users : []);
+    return;
+  }
+
+  if (type === SERVER_TYPES.FRIEND_ONLINE || type === SERVER_TYPES.FRIEND_OFFLINE) {
+    state.friendPresence.set(message.username, type === SERVER_TYPES.FRIEND_ONLINE);
+    renderUsers();
+    return;
+  }
+
   if (type === SERVER_TYPES.PRIVATE) {
     handlePrivateMessage(message);
+    return;
+  }
+
+  if (type === SERVER_TYPES.FILE_MESSAGE || type === SERVER_TYPES.IMAGE_MESSAGE) {
+    handleFileMessage(message);
     return;
   }
 
@@ -1110,6 +1313,20 @@ function handleUsers(usersText) {
   setActionStatus('Online users refreshed.');
 }
 
+function handleFriends(friends) {
+  state.users.clear();
+  state.friendPresence.clear();
+  for (const friend of Array.isArray(friends) ? friends : []) {
+    if (!friend.username) {
+      continue;
+    }
+    state.users.add(friend.username);
+    state.friendPresence.set(friend.username, Boolean(friend.online));
+  }
+  refreshAllLists();
+  setActionStatus('Friend list refreshed.');
+}
+
 function handlePrivateMessage(message) {
   const from = message.from || '';
   if (!from) {
@@ -1121,6 +1338,49 @@ function handlePrivateMessage(message) {
     id: message.id,
     sender: from,
     content: message.message || '',
+    createdAt: message.created_at,
+    kind: MESSAGE_KIND.OTHER
+  }, true, true);
+}
+
+function fileFromMessage(message) {
+  if (!message.file_id || !message.url) {
+    return null;
+  }
+  return {
+    fileId: message.file_id,
+    originalFilename: message.original_filename || 'file',
+    mimeType: message.mime_type || 'application/octet-stream',
+    size: message.size || 0,
+    url: resolveFileUrl(message.url),
+    checksum: message.checksum || ''
+  };
+}
+
+function resolveFileUrl(url) {
+  if (!url || !url.startsWith('/')) {
+    return url;
+  }
+  const gateway = new URL(elements.gatewayUrl.value || defaultGatewayUrl());
+  if (gateway.host === window.location.host) {
+    return url;
+  }
+  gateway.protocol = gateway.protocol === 'wss:' ? 'https:' : 'http:';
+  gateway.pathname = url;
+  gateway.search = '';
+  gateway.hash = '';
+  return gateway.toString();
+}
+
+function handleFileMessage(message) {
+  const from = message.from || '';
+  if (!from) {
+    return;
+  }
+  addMessageToConversation(CONVERSATION.PRIVATE, from, {
+    id: message.id,
+    sender: from,
+    file: fileFromMessage(message),
     createdAt: message.created_at,
     kind: MESSAGE_KIND.OTHER
   }, true, true);
@@ -1158,7 +1418,8 @@ function handlePrivateHistory(message) {
   for (const item of message.messages) {
     const sender = item.sender || '';
     const content = item.content || '';
-    if (!sender || !content) {
+    const file = fileFromMessage(item);
+    if (!sender || (!content && !file)) {
       continue;
     }
     const mine = sender === state.username;
@@ -1166,6 +1427,7 @@ function handlePrivateHistory(message) {
       id: item.id,
       sender: mine ? 'Me' : sender,
       content,
+      file,
       createdAt: item.created_at,
       kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER
     }, false, false)) {
@@ -1255,6 +1517,88 @@ function sendCurrentMessage(event) {
   setActionStatus('Message sent.');
 }
 
+async function uploadCurrentFile() {
+  if (!state.loggedIn || !state.token ||
+      state.current === null ||
+      state.current.type !== CONVERSATION.PRIVATE) {
+    setActionStatus('Select a friend before sending a file.', true);
+    return;
+  }
+  const file = elements.fileInput.files[0];
+  if (!file) {
+    setActionStatus('Choose a file first.', true);
+    return;
+  }
+
+  elements.uploadButton.disabled = true;
+  try {
+    const metadata = await window.ChatUpload.uploadFile({
+      endpoint: defaultUploadUrl(),
+      file,
+      token: state.token,
+      onProgress: (percent) => setActionStatus(`Uploading ${percent}%...`)
+    });
+    const target = state.current.id;
+    const type = String(metadata.mime_type || '').startsWith('image/')
+      ? 'image_message'
+      : 'file_message';
+    if (!sendMessage(type, {
+      target,
+      file_id: metadata.file_id
+    })) {
+      return;
+    }
+    addMessageToConversation(CONVERSATION.PRIVATE, target, {
+      sender: `Me -> ${target}`,
+      file: fileFromMessage(metadata),
+      createdAt: Math.floor(Date.now() / 1000),
+      kind: MESSAGE_KIND.MINE
+    }, true, false);
+    elements.fileInput.value = '';
+    setActionStatus('File uploaded and sent.');
+  } catch (error) {
+    setActionStatus(error.message, true);
+  } finally {
+    setMainControls();
+  }
+}
+
+function finishLogout() {
+  state.loggedIn = false;
+  state.username = '';
+  state.token = '';
+  state.users.clear();
+  state.friendPresence.clear();
+  state.friendRequests = [];
+  window.sessionStorage.removeItem('chatservice_token');
+  if (state.ws) {
+    state.ws.close(1000, 'Logged out');
+    state.ws = null;
+  }
+  elements.mainView.hidden = true;
+  elements.loginView.hidden = false;
+  setLoginEnabled(true);
+  setLoginStatus('Logged out.');
+  setConnectionStatus('Disconnected', 'disconnected');
+}
+
+function logoutCurrentUser() {
+  if (isSocketOpen()) {
+    sendMessage('logout');
+  } else {
+    finishLogout();
+  }
+}
+
+function searchFriends() {
+  const query = elements.friendSearchInput.value.trim();
+  if (!query) {
+    renderFriendSearchResults([]);
+    return;
+  }
+  sendMessage('search_user', { query });
+}
+
 function openRoomDialog(mode) {
   state.roomDialogMode = mode;
   elements.roomDialogTitle.textContent = mode === 'create' ? 'Create Room' : 'Join Room';
@@ -1308,17 +1652,29 @@ function toggleAdvancedSettings() {
   elements.advancedButton.setAttribute('aria-expanded', String(expanded));
 }
 
-elements.gatewayUrl.value = defaultGatewayUrl();
+elements.gatewayUrl.value =
+  window.sessionStorage.getItem('chatservice_gateway') || defaultGatewayUrl();
 elements.loginForm.addEventListener('submit', handleLoginSubmit);
+elements.registerButton.addEventListener('click', handleRegisterClick);
 elements.advancedButton.addEventListener('click', toggleAdvancedSettings);
+elements.logoutButton.addEventListener('click', logoutCurrentUser);
 elements.refreshUsersButton.addEventListener('click', () => {
-  setActionStatus('Refreshing online users...');
-  sendMessage('users');
+  setActionStatus('Refreshing friends...');
+  sendMessage('friends');
+  sendMessage('friend_requests');
+});
+elements.friendSearchButton.addEventListener('click', searchFriends);
+elements.friendSearchInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    searchFriends();
+  }
 });
 elements.createRoomButton.addEventListener('click', () => openRoomDialog('create'));
 elements.joinRoomButton.addEventListener('click', () => openRoomDialog('join'));
 elements.leaveRoomButton.addEventListener('click', leaveCurrentRoom);
 elements.messageForm.addEventListener('submit', sendCurrentMessage);
+elements.uploadButton.addEventListener('click', uploadCurrentFile);
 elements.roomDialogForm.addEventListener('submit', submitRoomDialog);
 elements.roomDialogCancel.addEventListener('click', closeRoomDialog);
 elements.roomDialog.addEventListener('click', (event) => {
@@ -1368,3 +1724,9 @@ renderUsers();
 renderRooms();
 renderRecent();
 renderMessages();
+
+const savedToken = window.sessionStorage.getItem('chatservice_token');
+if (savedToken) {
+  state.token = savedToken;
+  connectAndLogin('', '', 'authenticate', savedToken);
+}

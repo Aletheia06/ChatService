@@ -23,3 +23,10 @@ target_include_directories(chat_call_manager_test PRIVATE
 target_link_libraries(chat_call_manager_test PRIVATE muduo_base)
 
 add_test(NAME chat_call_manager_test COMMAND chat_call_manager_test)
+
+add_executable(chat_auth_storage_test
+  auth_storage_test.cc
+)
+target_link_libraries(chat_auth_storage_test PRIVATE chat_storage)
+
+add_test(NAME chat_auth_storage_test COMMAND chat_auth_storage_test)

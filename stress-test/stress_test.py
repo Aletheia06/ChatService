@@ -17,7 +17,7 @@ from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 PROTOCOL_MARKER = "__chatservice_stress_v1__"
@@ -399,6 +399,7 @@ class VirtualUser:
         self.closing = False
         self.disconnect_reported = False
         self.room: str | None = None
+        self.private_peer: VirtualUser | None = None
         self.role = "idle"
         self.sequence = 0
         self.random = random.Random(benchmark.args.seed + user_id * 104729)
@@ -424,10 +425,31 @@ class VirtualUser:
             self.reader_task = asyncio.create_task(self._reader_loop())
 
             await self._wait_for_ok("connected")
-            await self._send_request(
-                {"type": "login", "username": self.username},
-                expected_ok=f"logged in as {self.username}",
+            registration = await self._send_and_wait(
+                {
+                    "type": "register",
+                    "username": self.username,
+                    "display_name": self.username,
+                    "password": self.benchmark.password,
+                },
+                "registration result",
+                lambda response: response.get("type") == "register_result",
             )
+            if str(registration.get("success", "")).lower() != "true":
+                raise ProtocolError(
+                    str(registration.get("message", "registration failed"))
+                )
+            login = await self._send_and_wait(
+                {
+                    "type": "login",
+                    "username": self.username,
+                    "password": self.benchmark.password,
+                },
+                "login result",
+                lambda response: response.get("type") == "login_result",
+            )
+            if str(login.get("success", "")).lower() != "true":
+                raise ProtocolError(str(login.get("message", "login failed")))
             self.logged_in = True
             metrics.successful_connections += 1
             return True
@@ -486,27 +508,113 @@ class VirtualUser:
             )
             return False
 
+    async def establish_private_friendship(self, peer: "VirtualUser") -> bool:
+        try:
+            sent = await self._send_and_wait(
+                {"type": "send_friend_request", "target": peer.username},
+                f"friend request sent to {peer.username}",
+                lambda response: (
+                    response.get("type") == "friend_request_result"
+                    and response.get("action") == "sent"
+                    and response.get("target") == peer.username
+                ),
+            )
+            request_id = str(sent.get("request_id", ""))
+            if not request_id:
+                raise ProtocolError("friend request response omitted request_id")
+            await peer._wait_for_response(
+                f"friend request from {self.username}",
+                lambda response: (
+                    response.get("type") == "friend_request_received"
+                    and response.get("from_username") == self.username
+                    and str(response.get("request_id", "")) == request_id
+                ),
+            )
+            await peer._write_json(
+                {"type": "accept_friend_request", "request_id": request_id}
+            )
+            await peer._wait_for_response(
+                f"friend acceptance for {self.username}",
+                lambda response: (
+                    response.get("type") == "friend_request_result"
+                    and response.get("action") == "accepted"
+                    and response.get("peer") == self.username
+                ),
+            )
+            await self._wait_for_response(
+                f"friend acceptance by {peer.username}",
+                lambda response: (
+                    response.get("type") == "friend_request_result"
+                    and response.get("action") == "accepted"
+                    and response.get("peer") == peer.username
+                ),
+            )
+            self.private_peer = peer
+            if peer.private_peer is None:
+                peer.private_peer = self
+            return True
+        except Exception as exc:
+            self.benchmark.metrics.setup_failures += 1
+            self.benchmark.metrics.record_error("friendship_setup_failure")
+            log_event(
+                logging.WARNING,
+                "friendship_setup_failed",
+                "failed to establish benchmark friendship",
+                user=self.username,
+                peer=peer.username,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return False
+
     async def _send_request(
         self, request: dict[str, Any], expected_ok: str
     ) -> dict[str, Any]:
+        return await self._send_and_wait(
+            request,
+            expected_ok,
+            lambda response: (
+                response.get("type") == "ok"
+                and str(response.get("message", "")) == expected_ok
+            ),
+        )
+
+    async def _send_and_wait(
+        self,
+        request: dict[str, Any],
+        description: str,
+        predicate: Callable[[dict[str, Any]], bool],
+    ) -> dict[str, Any]:
         request["sent_at_us"] = str(time.time_ns() // 1000)
         await self._write_json(request)
-        return await self._wait_for_ok(expected_ok)
+        return await self._wait_for_response(description, predicate)
 
     async def _wait_for_ok(self, expected_message: str) -> dict[str, Any]:
+        return await self._wait_for_response(
+            expected_message,
+            lambda response: (
+                response.get("type") == "ok"
+                and str(response.get("message", "")) == expected_message
+            ),
+        )
+
+    async def _wait_for_response(
+        self,
+        description: str,
+        predicate: Callable[[dict[str, Any]], bool],
+    ) -> dict[str, Any]:
         deadline = time.monotonic() + self.benchmark.args.operation_timeout
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(f"timed out waiting for: {expected_message}")
+                raise TimeoutError(f"timed out waiting for: {description}")
             response = await asyncio.wait_for(
                 self.control_queue.get(), timeout=remaining
             )
-            response_type = response.get("type")
-            message = str(response.get("message", ""))
-            if response_type == "error":
-                raise ProtocolError(message or "server returned an error")
-            if response_type == "ok" and message == expected_message:
+            if response.get("type") == "error":
+                raise ProtocolError(
+                    str(response.get("message", "server returned an error"))
+                )
+            if predicate(response):
                 return response
 
     async def _write_json(self, payload: dict[str, Any]) -> None:
@@ -642,11 +750,10 @@ class VirtualUser:
                 return
             self.benchmark.metrics.record_delivery(self.username, payload, event)
             return
-        if event_type in ("ok", "error"):
-            if self.accept_control:
-                self.control_queue.put_nowait(event)
-            elif event_type == "error":
-                self.benchmark.metrics.record_error("server_error")
+        if self.accept_control:
+            self.control_queue.put_nowait(event)
+        elif event_type == "error":
+            self.benchmark.metrics.record_error("server_error")
 
     async def _report_disconnect(self) -> None:
         if self.disconnect_reported:
@@ -677,6 +784,7 @@ class Benchmark:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.run_id = uuid.uuid4().hex[:8]
+        self.password = f"ChatStress-{self.run_id}-Password"
         self.metrics = BenchmarkMetrics(
             requested_users=args.users,
             latency_reservoir=LatencyReservoir(
@@ -707,16 +815,14 @@ class Benchmark:
         )
 
     def choose_private_target(self, sender: VirtualUser) -> VirtualUser | None:
-        if not self.live_users:
-            return None
-        candidates = tuple(
-            user
-            for user in self.live_users
-            if user is not sender and user.is_live
-        )
-        if candidates:
-            return sender.random.choice(candidates)
-        return sender if sender.is_live else None
+        peer = sender.private_peer
+        if (
+            peer is not None
+            and peer in self.live_users
+            and peer.is_live
+        ):
+            return peer
+        return None
 
     async def run(self) -> dict[str, Any]:
         overall_start = time.monotonic()
@@ -830,6 +936,24 @@ class Benchmark:
         connected = [user for user in self.users if user.logged_in and user.is_live]
         self._assign_roles(connected)
 
+        private_users = [user for user in connected if user.role == "private"]
+        friendship_pairs = [
+            (private_users[index], private_users[index + 1])
+            for index in range(0, len(private_users) - 1, 2)
+        ]
+        if friendship_pairs:
+            await asyncio.gather(
+                *(
+                    requester.establish_private_friendship(peer)
+                    for requester, peer in friendship_pairs
+                )
+            )
+        if len(private_users) > 1 and len(private_users) % 2 == 1:
+            await private_users[-1].establish_private_friendship(private_users[0])
+        elif len(private_users) == 1:
+            self.metrics.setup_failures += 1
+            self.metrics.record_error("private_mode_requires_two_users")
+
         room_users = [user for user in connected if user.role == "room"]
         if room_users:
             room_count = min(self.args.rooms, len(room_users))
@@ -868,8 +992,10 @@ class Benchmark:
                     self.room_members.setdefault(room, set()).add(user)
 
         for user in connected:
-            if user.role != "room":
+            if user.role == "idle":
                 user.ready = True
+            elif user.role == "private":
+                user.ready = user.private_peer is not None
             user.accept_control = False
 
         log_event(

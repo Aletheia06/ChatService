@@ -9,7 +9,10 @@
 namespace Protocol
 {
 
-QByteArray buildLogin(const QString& username);
+QByteArray buildRegister(const QString& username,
+                         const QString& displayName,
+                         const QString& password);
+QByteArray buildLogin(const QString& username, const QString& password);
 QByteArray buildLogout();
 QByteArray buildUsersRequest();
 QByteArray buildPrivateMessage(const QString& target, const QString& message);

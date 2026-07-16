@@ -180,13 +180,35 @@ bool buildRequestFromCommand(const std::string& line,
   if (command == "LOGIN")
   {
     std::string username;
-    if (!readToken(trimmed, &pos, &username) || hasExtraText(trimmed, pos))
+    std::string password;
+    if (!readToken(trimmed, &pos, &username) ||
+        !readToken(trimmed, &pos, &password) ||
+        hasExtraText(trimmed, pos))
     {
-      *error = "usage: LOGIN username";
+      *error = "usage: LOGIN username password";
       return false;
     }
     object["type"] = "login";
     object["username"] = username;
+    object["password"] = password;
+    return finishObject(object, jsonLine);
+  }
+
+  if (command == "REGISTER")
+  {
+    std::string username;
+    std::string password;
+    if (!readToken(trimmed, &pos, &username) ||
+        !readToken(trimmed, &pos, &password))
+    {
+      *error = "usage: REGISTER username password [display_name]";
+      return false;
+    }
+    object["type"] = "register";
+    object["username"] = username;
+    object["password"] = password;
+    const std::string displayName = restOfLine(trimmed, pos);
+    object["display_name"] = displayName.empty() ? username : displayName;
     return finishObject(object, jsonLine);
   }
 
