@@ -2,6 +2,8 @@
 
 #include <QDateTime>
 #include <QLabel>
+#include <QHBoxLayout>
+#include <QPushButton>
 #include <QSizePolicy>
 #include <QVBoxLayout>
 
@@ -10,6 +12,8 @@ MessageBubble::MessageBubble(const QString& sender,
                              const QString& room,
                              Kind kind,
                              qint64 createdAt,
+                             bool allowReply,
+                             bool allowRecall,
                              QWidget* parent)
   : QWidget(parent),
     senderLabel_(nullptr),
@@ -57,6 +61,30 @@ MessageBubble::MessageBubble(const QString& sender,
   layout->addWidget(senderLabel_);
   layout->addWidget(messageLabel_);
   layout->addWidget(timeLabel_);
+  if (allowReply || allowRecall)
+  {
+    QHBoxLayout* actions = new QHBoxLayout();
+    actions->setContentsMargins(0, 0, 0, 0);
+    actions->addStretch(1);
+    if (allowReply)
+    {
+      QPushButton* reply = new QPushButton("Reply", this);
+      reply->setFlat(true);
+      connect(reply, &QPushButton::clicked, this, &MessageBubble::replyRequested);
+      actions->addWidget(reply);
+    }
+    if (allowRecall)
+    {
+      QPushButton* recall = new QPushButton("Recall", this);
+      recall->setFlat(true);
+      connect(recall,
+              &QPushButton::clicked,
+              this,
+              &MessageBubble::recallRequested);
+      actions->addWidget(recall);
+    }
+    layout->addLayout(actions);
+  }
   setLayout(layout);
 }
 

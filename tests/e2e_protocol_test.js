@@ -208,7 +208,8 @@ async function main() {
     const privateAck = restoredAlice.waitFor(
       (m) => m.type === 'ok' && m.target === bobName && m.id
     );
-    restoredAlice.send({ type: 'private', target: bobName, message: 'hello from e2e' });
+    restoredAlice.send({ type: 'private', target: bobName, message: 'hello from e2e',
+      client_message_id: `e2e-private-${suffix}` });
     assert.equal((await privateMessage).message, 'hello from e2e');
     const privateResult = await privateAck;
     assert.equal(privateResult.persistence_status, 'stored');
@@ -279,7 +280,8 @@ async function main() {
     const fileAck = restoredAlice.waitFor(
       (m) => m.type === 'ok' && m.target === bobName && m.id
     );
-    restoredAlice.send({ type: 'image_message', target: bobName, file_id: fileId });
+    restoredAlice.send({ type: 'image_message', target: bobName, file_id: fileId,
+      client_message_id: `e2e-image-${suffix}` });
     assert.equal((await imageMessage).original_filename, 'photo.png');
     const fileResult = await fileAck;
     assert.equal(fileResult.persistence_status, 'stored');
@@ -350,7 +352,8 @@ async function main() {
     restoredAlice.send({
       type: 'private',
       target: bobName,
-      message: 'persist while recipient is offline'
+      message: 'persist while recipient is offline',
+      client_message_id: `e2e-offline-${suffix}`
     });
     const offlinePrivateResult = await offlinePrivateAck;
     assert.equal(offlinePrivateResult.persistence_status, 'stored');
@@ -384,7 +387,8 @@ async function main() {
     const deniedPrivate = restoredAlice.waitFor(
       (m) => m.type === 'error' && m.message.includes('accepted friends')
     );
-    restoredAlice.send({ type: 'private', target: bobName, message: 'must be denied' });
+    restoredAlice.send({ type: 'private', target: bobName, message: 'must be denied',
+      client_message_id: `e2e-denied-${suffix}` });
     await deniedPrivate;
 
     const loggedOut = restoredAlice.waitFor((m) => m.type === 'logout_result');

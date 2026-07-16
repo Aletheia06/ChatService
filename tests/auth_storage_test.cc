@@ -658,14 +658,19 @@ int main()
           "SELECT (SELECT user_version FROM pragma_user_version), "
           "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' "
           "AND name = 'blocks'), "
-          "EXISTS(SELECT 1 FROM schema_migrations WHERE version = 2);",
+          "EXISTS(SELECT 1 FROM schema_migrations WHERE version = 2), "
+          "EXISTS(SELECT 1 FROM schema_migrations WHERE version = 3), "
+          "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' "
+          "AND name = 'message_receipts');",
           -1,
           &migrationCheck,
           NULL) != SQLITE_OK ||
       sqlite3_step(migrationCheck) != SQLITE_ROW ||
-      sqlite3_column_int(migrationCheck, 0) != 2 ||
+      sqlite3_column_int(migrationCheck, 0) != 3 ||
       sqlite3_column_int(migrationCheck, 1) != 1 ||
-      sqlite3_column_int(migrationCheck, 2) != 1)
+      sqlite3_column_int(migrationCheck, 2) != 1 ||
+      sqlite3_column_int(migrationCheck, 3) != 1 ||
+      sqlite3_column_int(migrationCheck, 4) != 1)
   {
     if (migrationCheck != NULL)
     {
@@ -735,13 +740,84 @@ int main()
   sqlite3_finalize(migrationCheck);
   sqlite3_close(migrationDb);
 
+  const std::string v2FailurePath =
+      "chat_auth_v2_migration_failure_test.sqlite3";
+  std::remove(v2FailurePath.c_str());
+  migrationDb = NULL;
+  if (sqlite3_open(v2FailurePath.c_str(), &migrationDb) != SQLITE_OK ||
+      sqlite3_exec(
+          migrationDb,
+          "CREATE TABLE schema_migrations ("
+          "version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);"
+          "INSERT INTO schema_migrations VALUES (1, 1), (2, 2);"
+          "CREATE TABLE messages ("
+          "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          "conversation_type TEXT NOT NULL,"
+          "conversation_id TEXT NOT NULL,"
+          "sender TEXT NOT NULL, receiver TEXT, room_id TEXT,"
+          "content TEXT NOT NULL, created_at INTEGER NOT NULL,"
+          "message_type TEXT NOT NULL DEFAULT 'text', file_id TEXT);"
+          "CREATE TRIGGER fail_v3_migration BEFORE INSERT "
+          "ON schema_migrations WHEN NEW.version = 3 "
+          "BEGIN SELECT RAISE(ABORT, 'forced v3 failure'); END;"
+          "PRAGMA user_version = 2;",
+          NULL,
+          NULL,
+          NULL) != SQLITE_OK)
+  {
+    if (migrationDb != NULL)
+    {
+      sqlite3_close(migrationDb);
+    }
+    return 68;
+  }
+  sqlite3_close(migrationDb);
+  chatservice::ChatStorage failedV2Upgrade;
+  if (failedV2Upgrade.init(v2FailurePath))
+  {
+    return 69;
+  }
+  migrationDb = NULL;
+  migrationCheck = NULL;
+  if (sqlite3_open(v2FailurePath.c_str(), &migrationDb) != SQLITE_OK ||
+      sqlite3_prepare_v2(
+          migrationDb,
+          "SELECT (SELECT user_version FROM pragma_user_version), "
+          "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' "
+          "AND name = 'message_receipts'), "
+          "EXISTS(SELECT 1 FROM pragma_table_info('messages') "
+          "WHERE name = 'client_message_id'), "
+          "EXISTS(SELECT 1 FROM pragma_table_info('messages') "
+          "WHERE name = 'payload_digest');",
+          -1,
+          &migrationCheck,
+          NULL) != SQLITE_OK ||
+      sqlite3_step(migrationCheck) != SQLITE_ROW ||
+      sqlite3_column_int(migrationCheck, 0) != 2 ||
+      sqlite3_column_int(migrationCheck, 1) != 0 ||
+      sqlite3_column_int(migrationCheck, 2) != 0 ||
+      sqlite3_column_int(migrationCheck, 3) != 0)
+  {
+    if (migrationCheck != NULL)
+    {
+      sqlite3_finalize(migrationCheck);
+    }
+    if (migrationDb != NULL)
+    {
+      sqlite3_close(migrationDb);
+    }
+    return 70;
+  }
+  sqlite3_finalize(migrationCheck);
+  sqlite3_close(migrationDb);
+
   const std::string newerUserVersionPath =
       "chat_auth_newer_user_version_test.sqlite3";
   std::remove(newerUserVersionPath.c_str());
   sqlite3* newerDb = NULL;
   if (sqlite3_open(newerUserVersionPath.c_str(), &newerDb) != SQLITE_OK ||
       sqlite3_exec(newerDb,
-                   "PRAGMA user_version = 3;",
+                   "PRAGMA user_version = 4;",
                    NULL,
                    NULL,
                    NULL) != SQLITE_OK)
@@ -768,7 +844,7 @@ int main()
                    "CREATE TABLE schema_migrations ("
                    "version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);"
                    "INSERT INTO schema_migrations(version, applied_at) "
-                   "VALUES (3, 1);",
+                   "VALUES (4, 1);",
                    NULL,
                    NULL,
                    NULL) != SQLITE_OK)

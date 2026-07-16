@@ -250,6 +250,15 @@ bool matchesInternalSecret(const std::string& expected,
       PasswordHasher::constantTimeEquals(expected, provided);
 }
 
+JsonObject makeMessageError(const std::string& message,
+                            const std::string& clientMessageId)
+{
+  JsonObject response = makeErrorResponse(message);
+  response["action"] = "message_rejected";
+  response["client_message_id"] = clientMessageId;
+  return response;
+}
+
 int parseHistoryLimit(const std::string& value)
 {
   if (value.empty())
@@ -342,6 +351,43 @@ void appendFileFields(std::ostringstream* stream,
   appendJsonStringField(stream, "checksum", file.checksum, first);
 }
 
+void appendMessageLifecycleFields(std::ostringstream* stream,
+                                  const Message& message,
+                                  bool* first)
+{
+  appendJsonStringField(stream,
+                        "client_message_id",
+                        message.clientMessageId,
+                        first);
+  appendJsonIntField(stream,
+                     "reply_to_message_id",
+                     message.replyToMessageId,
+                     first);
+  appendJsonStringField(stream, "reply_sender", message.replySender, first);
+  appendJsonStringField(stream, "reply_preview", message.replyPreview, first);
+  appendJsonBoolField(stream, "reply_recalled", message.replyRecalled, first);
+  appendJsonIntField(stream, "recalled_at", message.recalledAt, first);
+  appendJsonIntField(stream,
+                     "delivered_device_count",
+                     message.deliveredDeviceCount,
+                     first);
+  appendJsonBoolField(stream, "read", message.read, first);
+}
+
+void addMessageLifecycleFields(JsonObject* object, const Message& message)
+{
+  (*object)["client_message_id"] = message.clientMessageId;
+  (*object)["reply_to_message_id"] =
+      int64ToString(message.replyToMessageId);
+  (*object)["reply_sender"] = message.replySender;
+  (*object)["reply_preview"] = message.replyPreview;
+  (*object)["reply_recalled"] = message.replyRecalled ? "true" : "false";
+  (*object)["recalled_at"] = int64ToString(message.recalledAt);
+  (*object)["delivered_device_count"] =
+      int64ToString(message.deliveredDeviceCount);
+  (*object)["read"] = message.read ? "true" : "false";
+}
+
 void appendPrivateMessageJson(std::ostringstream* stream,
                               const Message& message)
 {
@@ -353,6 +399,7 @@ void appendPrivateMessageJson(std::ostringstream* stream,
   appendJsonStringField(stream, "content", message.content, &first);
   appendJsonIntField(stream, "created_at", message.createdAt, &first);
   appendJsonStringField(stream, "message_type", message.messageType, &first);
+  appendMessageLifecycleFields(stream, message, &first);
   if (!message.fileId.empty())
   {
     appendFileFields(stream, message.file, &first);
@@ -371,6 +418,7 @@ void appendRoomMessageJson(std::ostringstream* stream,
   appendJsonStringField(stream, "content", message.content, &first);
   appendJsonIntField(stream, "created_at", message.createdAt, &first);
   appendJsonStringField(stream, "message_type", message.messageType, &first);
+  appendMessageLifecycleFields(stream, message, &first);
   *stream << "}";
 }
 
@@ -579,24 +627,23 @@ std::string buildSessionsResponse(const std::vector<SessionInfo>& sessions)
 
 std::string buildFileMessageEvent(const std::string& from,
                                   const std::string& target,
-                                  const FileRecord& file,
-                                  int64_t messageId,
-                                  int64_t createdAt)
+                                  const Message& message)
 {
   std::ostringstream stream;
   stream << "{";
   bool first = true;
   appendJsonStringField(&stream,
                         "type",
-                        file.mimeType.find("image/") == 0
+                        message.file.mimeType.find("image/") == 0
                             ? "image_message"
                             : "file_message",
                         &first);
   appendJsonStringField(&stream, "from", from, &first);
   appendJsonStringField(&stream, "target", target, &first);
-  appendJsonIntField(&stream, "id", messageId, &first);
-  appendJsonIntField(&stream, "created_at", createdAt, &first);
-  appendFileFields(&stream, file, &first);
+  appendJsonIntField(&stream, "id", message.id, &first);
+  appendJsonIntField(&stream, "created_at", message.createdAt, &first);
+  appendMessageLifecycleFields(&stream, message, &first);
+  appendFileFields(&stream, message.file, &first);
   stream << "}\n";
   return stream.str();
 }
@@ -1288,7 +1335,9 @@ void ChatServer::unblockUser(const ChatSessionPtr& session,
 
 void ChatServer::sendPrivate(const ChatSessionPtr& session,
                              const std::string& target,
-                             const std::string& message)
+                             const std::string& message,
+                             const std::string& clientMessageId,
+                             const std::string& replyToMessageIdText)
 {
   std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string from;
@@ -1298,71 +1347,111 @@ void ChatServer::sendPrivate(const ChatSessionPtr& session,
   }
   if (!isValidName(target))
   {
-    session->sendJson(makeErrorResponse("invalid target username"));
+    session->sendJson(makeMessageError("invalid target username",
+                                       clientMessageId));
     return;
   }
   User targetUser;
   if (!storage_.findUserByUsername(target, &targetUser))
   {
-    session->sendJson(makeErrorResponse("target user not found"));
+    session->sendJson(makeMessageError("target user not found",
+                                       clientMessageId));
     return;
   }
   const std::string canonicalTarget = targetUser.username;
   if (message.empty())
   {
-    session->sendJson(makeErrorResponse("message cannot be empty"));
+    session->sendJson(makeMessageError("message cannot be empty",
+                                       clientMessageId));
     return;
   }
   if (message.size() > kMaxRequestLineBytes / 2)
   {
-    session->sendJson(makeErrorResponse("message is too large"));
+    session->sendJson(makeMessageError("message is too large",
+                                       clientMessageId));
+    return;
+  }
+  if (!isValidCallId(clientMessageId))
+  {
+    session->sendJson(makeMessageError("invalid client_message_id",
+                                       clientMessageId));
+    return;
+  }
+  const int64_t replyToMessageId = parsePositiveInt64(replyToMessageIdText);
+  if (!replyToMessageIdText.empty() && replyToMessageId <= 0)
+  {
+    session->sendJson(makeMessageError("invalid reply_to_message_id",
+                                       clientMessageId));
     return;
   }
   if (!friendService_.areFriends(from, canonicalTarget))
   {
-    session->sendJson(makeErrorResponse(
-        "private messages are limited to accepted friends"));
+    session->sendJson(makeMessageError(
+        "private messages are limited to accepted friends",
+        clientMessageId));
     return;
   }
 
   const int64_t createdAt = currentTimeSeconds();
-  int64_t messageId = 0;
+  Message savedMessage;
+  bool inserted = false;
+  std::string error;
   if (!storage_.savePrivateMessage(from,
                                    canonicalTarget,
                                    message,
+                                   clientMessageId,
+                                   replyToMessageId,
                                    createdAt,
-                                   &messageId))
+                                   &savedMessage,
+                                   &inserted,
+                                   &error))
   {
-    session->sendJson(makeErrorResponse("failed to save private message"));
+    session->sendJson(makeMessageError(error, clientMessageId));
     return;
   }
 
   const std::vector<muduo::net::TcpConnectionPtr> targetConnections =
       userManager_.findAll(canonicalTarget);
-  if (!targetConnections.empty())
+  if (inserted)
   {
     JsonObject event;
     event["type"] = "private";
     event["from"] = from;
+    event["target"] = canonicalTarget;
     event["message"] = message;
-    event["id"] = int64ToString(messageId);
-    event["created_at"] = int64ToString(createdAt);
+    event["id"] = int64ToString(savedMessage.id);
+    event["created_at"] = int64ToString(savedMessage.createdAt);
+    event["persistence_status"] = "stored";
+    addMessageLifecycleFields(&event, savedMessage);
     const std::string eventLine = makeJsonLine(event);
     for (std::size_t i = 0; i < targetConnections.size(); ++i)
     {
       targetConnections[i]->send(eventLine);
     }
+    const std::vector<muduo::net::TcpConnectionPtr> senderConnections =
+        userManager_.findAll(from);
+    for (std::size_t i = 0; i < senderConnections.size(); ++i)
+    {
+      if (senderConnections[i] != session->connection())
+      {
+        senderConnections[i]->send(eventLine);
+      }
+    }
   }
   JsonObject response = makeOkResponse(
-      targetConnections.empty() ? "private message saved"
-                                : "private message sent");
+      inserted ? "private message stored" : "private message already stored");
+  response["action"] = "message_ack";
   response["persistence_status"] = "stored";
-  response["fanout_status"] = targetConnections.empty()
+  response["fanout_status"] = !inserted
+      ? "not_attempted_idempotent_replay"
+      : targetConnections.empty()
       ? "not_attempted_no_connection"
       : "attempted";
   response["target"] = canonicalTarget;
-  response["id"] = int64ToString(messageId);
-  response["created_at"] = int64ToString(createdAt);
+  response["id"] = int64ToString(savedMessage.id);
+  response["created_at"] = int64ToString(savedMessage.createdAt);
+  response["idempotent_replay"] = inserted ? "false" : "true";
+  addMessageLifecycleFields(&response, savedMessage);
   session->sendJson(response);
 }
 
@@ -1479,7 +1568,8 @@ void ChatServer::authorizeFileDownload(const ChatSessionPtr& session,
 
 void ChatServer::sendFileMessage(const ChatSessionPtr& session,
                                  const std::string& target,
-                                 const std::string& fileId)
+                                 const std::string& fileId,
+                                 const std::string& clientMessageId)
 {
   std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string from;
@@ -1492,62 +1582,91 @@ void ChatServer::sendFileMessage(const ChatSessionPtr& session,
       !storage_.findUserByUsername(target, &targetUser) ||
       !friendService_.areFriends(from, targetUser.username))
   {
-    session->sendJson(makeErrorResponse(
-        "file messages are limited to accepted friends"));
+    session->sendJson(makeMessageError(
+        "file messages are limited to accepted friends",
+        clientMessageId));
     return;
   }
 
   FileRecord file;
   if (!storage_.findFile(fileId, &file))
   {
-    session->sendJson(makeErrorResponse("file metadata not found"));
+    session->sendJson(makeMessageError("file metadata not found",
+                                       clientMessageId));
     return;
   }
   if (file.uploader != from)
   {
-    session->sendJson(makeErrorResponse("cannot send another user's upload"));
+    session->sendJson(makeMessageError("cannot send another user's upload",
+                                       clientMessageId));
+    return;
+  }
+  if (!isValidCallId(clientMessageId))
+  {
+    session->sendJson(makeMessageError("invalid client_message_id",
+                                       clientMessageId));
     return;
   }
 
   const int64_t createdAt = currentTimeSeconds();
-  int64_t messageId = 0;
+  Message savedMessage;
+  bool inserted = false;
+  std::string error;
   if (!storage_.savePrivateFileMessage(from,
                                        targetUser.username,
                                        fileId,
+                                       clientMessageId,
                                        createdAt,
-                                       &messageId))
+                                       &savedMessage,
+                                       &inserted,
+                                       &error))
   {
-    session->sendJson(makeErrorResponse("failed to save file message"));
+    session->sendJson(makeMessageError(error, clientMessageId));
     return;
   }
 
   const std::string eventLine =
       buildFileMessageEvent(from,
                             targetUser.username,
-                            file,
-                            messageId,
-                            createdAt);
+                            savedMessage);
   const std::vector<muduo::net::TcpConnectionPtr> targetConnections =
       userManager_.findAll(targetUser.username);
-  for (std::size_t i = 0; i < targetConnections.size(); ++i)
+  if (inserted)
   {
-    targetConnections[i]->send(eventLine);
+    for (std::size_t i = 0; i < targetConnections.size(); ++i)
+    {
+      targetConnections[i]->send(eventLine);
+    }
+    const std::vector<muduo::net::TcpConnectionPtr> senderConnections =
+        userManager_.findAll(from);
+    for (std::size_t i = 0; i < senderConnections.size(); ++i)
+    {
+      if (senderConnections[i] != session->connection())
+      {
+        senderConnections[i]->send(eventLine);
+      }
+    }
   }
 
   JsonObject response = makeOkResponse(
-      targetConnections.empty() ? "file message saved" : "file message sent");
+      inserted ? "file message stored" : "file message already stored");
+  response["action"] = "message_ack";
   response["persistence_status"] = "stored";
-  response["fanout_status"] = targetConnections.empty()
+  response["fanout_status"] = !inserted
+      ? "not_attempted_idempotent_replay"
+      : targetConnections.empty()
       ? "not_attempted_no_connection"
       : "attempted";
   response["target"] = targetUser.username;
-  response["id"] = int64ToString(messageId);
-  response["created_at"] = int64ToString(createdAt);
+  response["id"] = int64ToString(savedMessage.id);
+  response["created_at"] = int64ToString(savedMessage.createdAt);
+  response["idempotent_replay"] = inserted ? "false" : "true";
   response["file_id"] = file.fileId;
   response["original_filename"] = file.originalFilename;
   response["mime_type"] = file.mimeType;
   response["size"] = int64ToString(file.size);
   response["checksum"] = file.checksum;
+  addMessageLifecycleFields(&response, savedMessage);
   session->sendJson(response);
 }
 
@@ -1607,7 +1726,9 @@ void ChatServer::leaveRoom(const ChatSessionPtr& session,
 
 void ChatServer::sendRoomMessage(const ChatSessionPtr& session,
                                  const std::string& room,
-                                 const std::string& message)
+                                 const std::string& message,
+                                 const std::string& clientMessageId,
+                                 const std::string& replyToMessageIdText)
 {
   std::string username;
   if (!requireLoggedIn(session, &username))
@@ -1616,7 +1737,21 @@ void ChatServer::sendRoomMessage(const ChatSessionPtr& session,
   }
   if (message.empty())
   {
-    session->sendJson(makeErrorResponse("message cannot be empty"));
+    session->sendJson(makeMessageError("message cannot be empty",
+                                       clientMessageId));
+    return;
+  }
+  if (!isValidCallId(clientMessageId))
+  {
+    session->sendJson(makeMessageError("invalid client_message_id",
+                                       clientMessageId));
+    return;
+  }
+  const int64_t replyToMessageId = parsePositiveInt64(replyToMessageIdText);
+  if (!replyToMessageIdText.empty() && replyToMessageId <= 0)
+  {
+    session->sendJson(makeMessageError("invalid reply_to_message_id",
+                                       clientMessageId));
     return;
   }
 
@@ -1624,19 +1759,24 @@ void ChatServer::sendRoomMessage(const ChatSessionPtr& session,
   std::string error;
   if (!roomManager_.membersForMessage(room, username, &members, &error))
   {
-    session->sendJson(makeErrorResponse(error));
+    session->sendJson(makeMessageError(error, clientMessageId));
     return;
   }
 
   const int64_t createdAt = currentTimeSeconds();
-  int64_t messageId = 0;
+  Message savedMessage;
+  bool inserted = false;
   if (!storage_.saveRoomMessage(room,
                                 username,
                                 message,
+                                clientMessageId,
+                                replyToMessageId,
                                 createdAt,
-                                &messageId))
+                                &savedMessage,
+                                &inserted,
+                                &error))
   {
-    session->sendJson(makeErrorResponse("failed to save room message"));
+    session->sendJson(makeMessageError(error, clientMessageId));
     return;
   }
 
@@ -1645,20 +1785,182 @@ void ChatServer::sendRoomMessage(const ChatSessionPtr& session,
   event["room"] = room;
   event["from"] = username;
   event["message"] = message;
-  event["id"] = int64ToString(messageId);
-  event["created_at"] = int64ToString(createdAt);
+  event["id"] = int64ToString(savedMessage.id);
+  event["created_at"] = int64ToString(savedMessage.createdAt);
+  event["persistence_status"] = "stored";
+  addMessageLifecycleFields(&event, savedMessage);
 
-  const std::string eventLine = makeJsonLine(event);
-  const std::vector<muduo::net::TcpConnectionPtr> connections =
-      userManager_.findMany(members);
-  for (std::vector<muduo::net::TcpConnectionPtr>::const_iterator it =
-           connections.begin();
-       it != connections.end();
-       ++it)
+  if (inserted)
   {
-    if (*it)
+    const std::string eventLine = makeJsonLine(event);
+    const std::vector<muduo::net::TcpConnectionPtr> connections =
+        userManager_.findMany(members);
+    for (std::vector<muduo::net::TcpConnectionPtr>::const_iterator it =
+             connections.begin();
+         it != connections.end();
+         ++it)
     {
-      (*it)->send(eventLine);
+      if (*it)
+      {
+        (*it)->send(eventLine);
+      }
+    }
+  }
+
+  JsonObject response = makeOkResponse(
+      inserted ? "room message stored" : "room message already stored");
+  response["action"] = "message_ack";
+  response["room"] = room;
+  response["id"] = int64ToString(savedMessage.id);
+  response["created_at"] = int64ToString(savedMessage.createdAt);
+  response["persistence_status"] = "stored";
+  response["fanout_status"] = inserted ? "attempted"
+                                        : "not_attempted_idempotent_replay";
+  response["idempotent_replay"] = inserted ? "false" : "true";
+  addMessageLifecycleFields(&response, savedMessage);
+  session->sendJson(response);
+}
+
+void ChatServer::updateMessageReceipt(const ChatSessionPtr& session,
+                                      const std::string& messageIdText,
+                                      bool read)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  const int64_t messageId = parsePositiveInt64(messageIdText);
+  User user;
+  Message existing;
+  if (messageId <= 0 || !storage_.findUserByUsername(username, &user) ||
+      !storage_.findMessage(messageId, &existing))
+  {
+    session->sendJson(makeErrorResponse("message not found"));
+    return;
+  }
+
+  std::vector<std::string> roomMembers;
+  std::string error;
+  if (existing.conversationType == "private")
+  {
+    if (existing.receiver != username ||
+        !friendService_.areFriends(existing.sender, existing.receiver))
+    {
+      session->sendJson(makeErrorResponse("message receipt not allowed"));
+      return;
+    }
+  }
+  else if (!roomManager_.membersForMessage(existing.roomId,
+                                           username,
+                                           &roomMembers,
+                                           &error))
+  {
+    session->sendJson(makeErrorResponse("message receipt not allowed"));
+    return;
+  }
+
+  Message updated;
+  if (!storage_.recordMessageReceipt(
+          messageId,
+          user.id,
+          PasswordHasher::tokenDigest(session->sessionToken()),
+          read,
+          currentTimeSeconds(),
+          &updated,
+          &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject event;
+  event["type"] = "message_receipt";
+  event["message_id"] = int64ToString(updated.id);
+  event["status"] = read ? "read" : "delivered";
+  event["delivered_device_count"] =
+      int64ToString(updated.deliveredDeviceCount);
+  event["read"] = updated.read ? "true" : "false";
+  event["conversation_type"] = updated.conversationType;
+  event["conversation_id"] = updated.conversationId;
+  if (updated.conversationType == "private")
+  {
+    sendToUser(updated.sender, event);
+    sendToUser(updated.receiver, event);
+  }
+  else
+  {
+    const std::string line = makeJsonLine(event);
+    const std::vector<muduo::net::TcpConnectionPtr> connections =
+        userManager_.findMany(roomMembers);
+    for (std::size_t i = 0; i < connections.size(); ++i)
+    {
+      connections[i]->send(line);
+    }
+  }
+}
+
+void ChatServer::recallMessage(const ChatSessionPtr& session,
+                               const std::string& messageIdText)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  const int64_t messageId = parsePositiveInt64(messageIdText);
+  Message existing;
+  if (messageId <= 0 || !storage_.findMessage(messageId, &existing))
+  {
+    session->sendJson(makeErrorResponse("message not found"));
+    return;
+  }
+
+  std::vector<std::string> roomMembers;
+  std::string error;
+  if (existing.conversationType == "room" &&
+      !roomManager_.membersForMessage(existing.roomId,
+                                      username,
+                                      &roomMembers,
+                                      &error))
+  {
+    session->sendJson(makeErrorResponse("message recall not allowed"));
+    return;
+  }
+
+  Message recalled;
+  if (!storage_.recallMessage(username,
+                              messageId,
+                              currentTimeSeconds(),
+                              &recalled,
+                              &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject event;
+  event["type"] = "message_recalled";
+  event["message_id"] = int64ToString(recalled.id);
+  event["sender"] = recalled.sender;
+  event["conversation_type"] = recalled.conversationType;
+  event["conversation_id"] = recalled.conversationId;
+  event["recalled_at"] = int64ToString(recalled.recalledAt);
+  if (recalled.conversationType == "private")
+  {
+    sendToUser(recalled.sender, event);
+    sendToUser(recalled.receiver, event);
+  }
+  else
+  {
+    const std::string line = makeJsonLine(event);
+    const std::vector<muduo::net::TcpConnectionPtr> connections =
+        userManager_.findMany(roomMembers);
+    for (std::size_t i = 0; i < connections.size(); ++i)
+    {
+      connections[i]->send(line);
     }
   }
 }

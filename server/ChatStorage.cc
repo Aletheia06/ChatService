@@ -1,6 +1,7 @@
 #include "server/ChatStorage.h"
 
 #include "common/Json.h"
+#include "server/security/PasswordHasher.h"
 
 #include <sqlite3.h>
 
@@ -15,7 +16,8 @@ namespace
 
 const int kDefaultHistoryLimit = 50;
 const int kMaxHistoryLimit = 500;
-const int kSchemaVersion = 2;
+const int kSchemaVersion = 3;
+const int64_t kRecallWindowSeconds = 120;
 
 int sanitizeLimit(int limit)
 {
@@ -99,6 +101,15 @@ Message messageFromStatement(sqlite3_stmt* statement)
   message.messageType = columnText(statement, 8);
   message.fileId = columnText(statement, 9);
   message.file = fileFromStatement(statement, 10);
+  message.clientMessageId = columnText(statement, 20);
+  message.replyToMessageId = sqlite3_column_int64(statement, 21);
+  message.recalledAt = sqlite3_column_int64(statement, 22);
+  message.replySender = columnText(statement, 23);
+  message.replyPreview = columnText(statement, 24);
+  message.replyRecalled = sqlite3_column_int(statement, 25) != 0;
+  message.deliveredDeviceCount = sqlite3_column_int(statement, 26);
+  message.read = sqlite3_column_int(statement, 27) != 0;
+  message.payloadDigest = columnText(statement, 28);
   return message;
 }
 
@@ -116,10 +127,229 @@ const char* kMessageSelect =
     "COALESCE(u.username, ''), COALESCE(f.original_filename, ''), "
     "COALESCE(f.stored_filename, ''), COALESCE(f.mime_type, ''), "
     "COALESCE(f.size, 0), COALESCE(f.url, ''), "
-    "COALESCE(f.checksum, ''), COALESCE(f.created_at, 0) "
+    "COALESCE(f.checksum, ''), COALESCE(f.created_at, 0), "
+    "COALESCE(m.client_message_id, ''), "
+    "COALESCE(m.reply_to_message_id, 0), COALESCE(m.recalled_at, 0), "
+    "COALESCE(reply.sender, ''), "
+    "CASE WHEN reply.recalled_at IS NOT NULL THEN '' "
+    "WHEN reply.message_type = 'file' THEN '[File]' "
+    "ELSE substr(COALESCE(reply.content, ''), 1, 120) END, "
+    "CASE WHEN reply.recalled_at IS NOT NULL THEN 1 ELSE 0 END, "
+    "(SELECT COUNT(*) FROM message_receipts receipt "
+    "WHERE receipt.message_id = m.id AND receipt.delivered_at IS NOT NULL), "
+    "EXISTS(SELECT 1 FROM message_receipts receipt "
+    "WHERE receipt.message_id = m.id AND receipt.read_at IS NOT NULL), "
+    "COALESCE(m.payload_digest, '') "
     "FROM messages m "
     "LEFT JOIN files f ON f.file_id = m.file_id "
-    "LEFT JOIN users u ON u.id = f.user_id ";
+    "LEFT JOIN users u ON u.id = f.user_id "
+    "LEFT JOIN messages reply ON reply.id = m.reply_to_message_id ";
+
+void setError(std::string* error, const std::string& value)
+{
+  if (error != NULL)
+  {
+    *error = value;
+  }
+}
+
+void appendDigestPart(std::ostringstream* stream, const std::string& value)
+{
+  *stream << value.size() << ":" << value;
+}
+
+std::string messagePayloadDigest(const std::string& conversationType,
+                                 const std::string& conversationId,
+                                 const std::string& sender,
+                                 const std::string& receiver,
+                                 const std::string& roomId,
+                                 const std::string& content,
+                                 const std::string& messageType,
+                                 const std::string& fileId,
+                                 int64_t replyToMessageId)
+{
+  std::ostringstream payload;
+  appendDigestPart(&payload, conversationType);
+  appendDigestPart(&payload, conversationId);
+  appendDigestPart(&payload, sender);
+  appendDigestPart(&payload, receiver);
+  appendDigestPart(&payload, roomId);
+  appendDigestPart(&payload, content);
+  appendDigestPart(&payload, messageType);
+  appendDigestPart(&payload, fileId);
+  payload << replyToMessageId;
+  return PasswordHasher::tokenDigest(payload.str());
+}
+
+bool loadMessageById(sqlite3* db, int64_t messageId, Message* message)
+{
+  const std::string sql = std::string(kMessageSelect) + "WHERE m.id = ?;";
+  sqlite3_stmt* statement = NULL;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &statement, NULL) != SQLITE_OK)
+  {
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, messageId);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  if (found && message != NULL)
+  {
+    *message = messageFromStatement(statement);
+  }
+  sqlite3_finalize(statement);
+  return found;
+}
+
+bool validateReply(sqlite3* db,
+                   int64_t replyToMessageId,
+                   const std::string& conversationType,
+                   const std::string& conversationId,
+                   std::string* error)
+{
+  if (replyToMessageId <= 0)
+  {
+    return true;
+  }
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT conversation_type, conversation_id FROM messages WHERE id = ?;";
+  if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    setError(error, "failed to validate reply target");
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, replyToMessageId);
+  const bool found = sqlite3_step(statement) == SQLITE_ROW;
+  const bool sameConversation =
+      found && columnText(statement, 0) == conversationType &&
+      columnText(statement, 1) == conversationId;
+  sqlite3_finalize(statement);
+  if (!sameConversation)
+  {
+    setError(error, found ? "reply target belongs to another conversation"
+                          : "reply target not found");
+  }
+  return sameConversation;
+}
+
+bool saveLifecycleMessage(sqlite3* db,
+                          const std::string& conversationType,
+                          const std::string& conversationId,
+                          const std::string& sender,
+                          const std::string& receiver,
+                          const std::string& roomId,
+                          const std::string& content,
+                          const std::string& messageType,
+                          const std::string& fileId,
+                          const std::string& clientMessageId,
+                          int64_t replyToMessageId,
+                          int64_t timestamp,
+                          Message* message,
+                          bool* inserted,
+                          std::string* error)
+{
+  if (clientMessageId.empty())
+  {
+    setError(error, "client_message_id is required");
+    return false;
+  }
+  if (!validateReply(db,
+                     replyToMessageId,
+                     conversationType,
+                     conversationId,
+                     error))
+  {
+    return false;
+  }
+  const std::string payloadDigest = messagePayloadDigest(conversationType,
+                                                         conversationId,
+                                                         sender,
+                                                         receiver,
+                                                         roomId,
+                                                         content,
+                                                         messageType,
+                                                         fileId,
+                                                         replyToMessageId);
+
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "INSERT OR IGNORE INTO messages "
+      "(conversation_type, conversation_id, sender, receiver, room_id, "
+      "content, created_at, message_type, file_id, client_message_id, "
+      "reply_to_message_id, recalled_at, payload_digest) "
+      "VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, "
+      "NULLIF(?, ''), ?, NULLIF(?, 0), NULL, ?);";
+  if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    setError(error, "failed to prepare message storage");
+    return false;
+  }
+  bindText(statement, 1, conversationType);
+  bindText(statement, 2, conversationId);
+  bindText(statement, 3, sender);
+  bindText(statement, 4, receiver);
+  bindText(statement, 5, roomId);
+  bindText(statement, 6, content);
+  sqlite3_bind_int64(statement, 7, timestamp);
+  bindText(statement, 8, messageType);
+  bindText(statement, 9, fileId);
+  bindText(statement, 10, clientMessageId);
+  sqlite3_bind_int64(statement, 11, replyToMessageId);
+  bindText(statement, 12, payloadDigest);
+  const bool stepped = sqlite3_step(statement) == SQLITE_DONE;
+  sqlite3_finalize(statement);
+  if (!stepped)
+  {
+    setError(error, "failed to save message");
+    return false;
+  }
+
+  const bool wasInserted = sqlite3_changes(db) == 1;
+  int64_t messageId = wasInserted ? sqlite3_last_insert_rowid(db) : 0;
+  if (!wasInserted)
+  {
+    const char* findSql =
+        "SELECT id FROM messages WHERE sender = ? AND client_message_id = ?;";
+    if (sqlite3_prepare_v2(db, findSql, -1, &statement, NULL) != SQLITE_OK)
+    {
+      setError(error, "failed to inspect idempotent message");
+      return false;
+    }
+    bindText(statement, 1, sender);
+    bindText(statement, 2, clientMessageId);
+    if (sqlite3_step(statement) == SQLITE_ROW)
+    {
+      messageId = sqlite3_column_int64(statement, 0);
+    }
+    sqlite3_finalize(statement);
+  }
+
+  Message stored;
+  if (messageId <= 0 || !loadMessageById(db, messageId, &stored))
+  {
+    setError(error, "failed to load stored message");
+    return false;
+  }
+  if (!wasInserted &&
+      (stored.conversationType != conversationType ||
+       stored.conversationId != conversationId || stored.sender != sender ||
+       stored.receiver != receiver || stored.roomId != roomId ||
+       stored.payloadDigest != payloadDigest ||
+       stored.messageType != messageType ||
+       stored.replyToMessageId != replyToMessageId))
+  {
+    setError(error, "client_message_id reused with different message");
+    return false;
+  }
+  if (message != NULL)
+  {
+    *message = stored;
+  }
+  if (inserted != NULL)
+  {
+    *inserted = wasInserted;
+  }
+  return true;
+}
 
 bool userIdsAreFriends(sqlite3* db, int64_t userA, int64_t userB)
 {
@@ -374,7 +604,11 @@ bool ChatStorage::migrate()
            "content TEXT NOT NULL,"
            "created_at INTEGER NOT NULL,"
            "message_type TEXT NOT NULL DEFAULT 'text',"
-           "file_id TEXT REFERENCES files(file_id)"
+           "file_id TEXT REFERENCES files(file_id),"
+           "client_message_id TEXT,"
+           "reply_to_message_id INTEGER REFERENCES messages(id),"
+           "recalled_at INTEGER,"
+           "payload_digest TEXT NOT NULL DEFAULT ''"
            ");");
 
   bool columnsOk = ok;
@@ -388,6 +622,25 @@ bool ChatStorage::migrate()
     columnsOk = exec("ALTER TABLE messages ADD COLUMN "
                      "file_id TEXT REFERENCES files(file_id);");
   }
+  if (columnsOk && !columnExists("messages", "client_message_id"))
+  {
+    columnsOk = exec("ALTER TABLE messages ADD COLUMN "
+                     "client_message_id TEXT;");
+  }
+  if (columnsOk && !columnExists("messages", "reply_to_message_id"))
+  {
+    columnsOk = exec("ALTER TABLE messages ADD COLUMN "
+                     "reply_to_message_id INTEGER REFERENCES messages(id);");
+  }
+  if (columnsOk && !columnExists("messages", "recalled_at"))
+  {
+    columnsOk = exec("ALTER TABLE messages ADD COLUMN recalled_at INTEGER;");
+  }
+  if (columnsOk && !columnExists("messages", "payload_digest"))
+  {
+    columnsOk = exec("ALTER TABLE messages ADD COLUMN "
+                     "payload_digest TEXT NOT NULL DEFAULT '';");
+  }
 
   const bool indexesOk =
       columnsOk &&
@@ -395,11 +648,30 @@ bool ChatStorage::migrate()
            "ON messages(conversation_type, conversation_id, created_at);") &&
       exec("CREATE INDEX IF NOT EXISTS idx_messages_file "
            "ON messages(file_id);") &&
+      exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_sender_client "
+           "ON messages(sender, client_message_id) "
+           "WHERE client_message_id IS NOT NULL "
+           "AND client_message_id <> '';") &&
+      exec("CREATE INDEX IF NOT EXISTS idx_messages_reply "
+           "ON messages(reply_to_message_id);") &&
+      exec("CREATE TABLE IF NOT EXISTS message_receipts ("
+           "message_id INTEGER NOT NULL REFERENCES messages(id) "
+           "ON DELETE CASCADE,"
+           "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+           "session_id TEXT NOT NULL,"
+           "delivered_at INTEGER NOT NULL,"
+           "read_at INTEGER,"
+           "PRIMARY KEY(message_id, user_id, session_id)"
+           ");") &&
+      exec("CREATE INDEX IF NOT EXISTS idx_message_receipts_user "
+           "ON message_receipts(user_id, message_id);") &&
       exec("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
            "VALUES (1, CAST(strftime('%s','now') AS INTEGER));") &&
       exec("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
            "VALUES (2, CAST(strftime('%s','now') AS INTEGER));") &&
-      exec("PRAGMA user_version=2;");
+      exec("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+           "VALUES (3, CAST(strftime('%s','now') AS INTEGER));") &&
+      exec("PRAGMA user_version=3;");
 
   if (!indexesOk)
   {
@@ -1362,6 +1634,50 @@ bool ChatStorage::savePrivateMessage(const std::string& sender,
   return ok;
 }
 
+bool ChatStorage::savePrivateMessage(const std::string& sender,
+                                     const std::string& receiver,
+                                     const std::string& content,
+                                     const std::string& clientMessageId,
+                                     int64_t replyToMessageId,
+                                     int64_t timestamp,
+                                     Message* message,
+                                     bool* inserted,
+                                     std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!exec("BEGIN IMMEDIATE;"))
+  {
+    setError(error, "failed to begin message transaction");
+    return false;
+  }
+  const bool saved = saveLifecycleMessage(
+      db_,
+      "private",
+      privateConversationId(sender, receiver),
+      sender,
+      receiver,
+      std::string(),
+      content,
+      "text",
+      std::string(),
+      clientMessageId,
+      replyToMessageId,
+      timestamp,
+      message,
+      inserted,
+      error);
+  if (!saved || !exec("COMMIT;"))
+  {
+    exec("ROLLBACK;");
+    if (saved)
+    {
+      setError(error, "failed to commit message");
+    }
+    return false;
+  }
+  return true;
+}
+
 bool ChatStorage::savePrivateFileMessage(const std::string& sender,
                                          const std::string& receiver,
                                          const std::string& fileId,
@@ -1393,6 +1709,49 @@ bool ChatStorage::savePrivateFileMessage(const std::string& sender,
   return ok;
 }
 
+bool ChatStorage::savePrivateFileMessage(const std::string& sender,
+                                         const std::string& receiver,
+                                         const std::string& fileId,
+                                         const std::string& clientMessageId,
+                                         int64_t timestamp,
+                                         Message* message,
+                                         bool* inserted,
+                                         std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!exec("BEGIN IMMEDIATE;"))
+  {
+    setError(error, "failed to begin message transaction");
+    return false;
+  }
+  const bool saved = saveLifecycleMessage(
+      db_,
+      "private",
+      privateConversationId(sender, receiver),
+      sender,
+      receiver,
+      std::string(),
+      std::string(),
+      "file",
+      fileId,
+      clientMessageId,
+      0,
+      timestamp,
+      message,
+      inserted,
+      error);
+  if (!saved || !exec("COMMIT;"))
+  {
+    exec("ROLLBACK;");
+    if (saved)
+    {
+      setError(error, "failed to commit message");
+    }
+    return false;
+  }
+  return true;
+}
+
 bool ChatStorage::saveRoomMessage(const std::string& roomId,
                                   const std::string& sender,
                                   const std::string& content,
@@ -1422,6 +1781,186 @@ bool ChatStorage::saveRoomMessage(const std::string& roomId,
   }
   sqlite3_finalize(statement);
   return ok;
+}
+
+bool ChatStorage::saveRoomMessage(const std::string& roomId,
+                                  const std::string& sender,
+                                  const std::string& content,
+                                  const std::string& clientMessageId,
+                                  int64_t replyToMessageId,
+                                  int64_t timestamp,
+                                  Message* message,
+                                  bool* inserted,
+                                  std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!exec("BEGIN IMMEDIATE;"))
+  {
+    setError(error, "failed to begin message transaction");
+    return false;
+  }
+  const bool saved = saveLifecycleMessage(db_,
+                                          "room",
+                                          roomId,
+                                          sender,
+                                          std::string(),
+                                          roomId,
+                                          content,
+                                          "text",
+                                          std::string(),
+                                          clientMessageId,
+                                          replyToMessageId,
+                                          timestamp,
+                                          message,
+                                          inserted,
+                                          error);
+  if (!saved || !exec("COMMIT;"))
+  {
+    exec("ROLLBACK;");
+    if (saved)
+    {
+      setError(error, "failed to commit message");
+    }
+    return false;
+  }
+  return true;
+}
+
+bool ChatStorage::findMessage(int64_t messageId, Message* message)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return loadMessageById(db_, messageId, message);
+}
+
+bool ChatStorage::recordMessageReceipt(int64_t messageId,
+                                       int64_t userId,
+                                       const std::string& sessionId,
+                                       bool read,
+                                       int64_t timestamp,
+                                       Message* message,
+                                       std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (sessionId.empty())
+  {
+    setError(error, "session id is required");
+    return false;
+  }
+
+  Message existing;
+  if (!loadMessageById(db_, messageId, &existing))
+  {
+    setError(error, "message not found");
+    return false;
+  }
+  sqlite3_stmt* user = NULL;
+  if (sqlite3_prepare_v2(db_,
+                        "SELECT username FROM users WHERE id = ? "
+                        "AND status = 'active';",
+                        -1,
+                        &user,
+                        NULL) != SQLITE_OK)
+  {
+    setError(error, "failed to validate receipt user");
+    return false;
+  }
+  sqlite3_bind_int64(user, 1, userId);
+  const bool userFound = sqlite3_step(user) == SQLITE_ROW;
+  const std::string username = userFound ? columnText(user, 0) : std::string();
+  sqlite3_finalize(user);
+  const bool allowed = userFound && username != existing.sender &&
+      (existing.conversationType == "room" || username == existing.receiver);
+  if (!allowed)
+  {
+    setError(error, "user cannot acknowledge this message");
+    return false;
+  }
+
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "INSERT INTO message_receipts "
+      "(message_id, user_id, session_id, delivered_at, read_at) "
+      "VALUES (?, ?, ?, ?, CASE WHEN ? THEN ? ELSE NULL END) "
+      "ON CONFLICT(message_id, user_id, session_id) DO UPDATE SET "
+      "delivered_at = MIN(delivered_at, excluded.delivered_at), "
+      "read_at = CASE "
+      "WHEN excluded.read_at IS NULL THEN message_receipts.read_at "
+      "WHEN message_receipts.read_at IS NULL THEN excluded.read_at "
+      "ELSE MIN(message_receipts.read_at, excluded.read_at) END;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    setError(error, "failed to prepare message receipt");
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, messageId);
+  sqlite3_bind_int64(statement, 2, userId);
+  bindText(statement, 3, sessionId);
+  sqlite3_bind_int64(statement, 4, timestamp);
+  sqlite3_bind_int(statement, 5, read ? 1 : 0);
+  sqlite3_bind_int64(statement, 6, timestamp);
+  const bool saved = sqlite3_step(statement) == SQLITE_DONE;
+  sqlite3_finalize(statement);
+  if (!saved || !loadMessageById(db_, messageId, message))
+  {
+    setError(error, "failed to save message receipt");
+    return false;
+  }
+  return true;
+}
+
+bool ChatStorage::recallMessage(const std::string& sender,
+                                int64_t messageId,
+                                int64_t timestamp,
+                                Message* message,
+                                std::string* error)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  Message existing;
+  if (!loadMessageById(db_, messageId, &existing))
+  {
+    setError(error, "message not found");
+    return false;
+  }
+  if (existing.sender != sender)
+  {
+    setError(error, "only the sender can recall this message");
+    return false;
+  }
+  if (existing.recalledAt > 0)
+  {
+    if (message != NULL)
+    {
+      *message = existing;
+    }
+    return true;
+  }
+  if (timestamp < existing.createdAt ||
+      timestamp > existing.createdAt + kRecallWindowSeconds)
+  {
+    setError(error, "message recall window has expired");
+    return false;
+  }
+
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "UPDATE messages SET content = '', file_id = NULL, recalled_at = ? "
+      "WHERE id = ? AND recalled_at IS NULL;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    setError(error, "failed to prepare message recall");
+    return false;
+  }
+  sqlite3_bind_int64(statement, 1, timestamp);
+  sqlite3_bind_int64(statement, 2, messageId);
+  const bool recalled = sqlite3_step(statement) == SQLITE_DONE &&
+      sqlite3_changes(db_) == 1;
+  sqlite3_finalize(statement);
+  if (!recalled || !loadMessageById(db_, messageId, message))
+  {
+    setError(error, "failed to recall message");
+    return false;
+  }
+  return true;
 }
 
 std::vector<Message> ChatStorage::loadPrivateHistory(

@@ -28,6 +28,8 @@ window.ChatProtocol = Object.freeze({
     ROOM: 'room',
     HISTORY_PRIVATE: 'history_private_result',
     HISTORY_ROOM: 'history_room_result',
+    MESSAGE_RECEIPT: 'message_receipt',
+    MESSAGE_RECALLED: 'message_recalled',
     GATEWAY_ERROR: 'gateway_error',
     CALL_INVITE: 'call_invite',
     CALL_ACCEPT: 'call_accept',

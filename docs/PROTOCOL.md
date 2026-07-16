@@ -101,6 +101,17 @@ removes only the caller's block and never recreates the old friendship.
 - `authorize_file_download` -> `file_download_authorized` (internal gateway request)
 - `file_message`
 - `image_message`
+- `message_delivered` (`message_id`) -> live `message_receipt`
+- `message_read` (`message_id`) -> live `message_receipt`
+- `recall_message` (`message_id`) -> live `message_recalled`
+
+Every new `private`, `room_msg`, `file_message`, and `image_message` request
+must contain a stable `client_message_id` (1-128 alphanumeric, `_`, `-`, or
+`.` characters). The server uniqueness key is sender plus client message ID.
+Retrying the same payload returns the original database ID and timestamp and
+does not fan out again; reusing the key for a different payload is rejected.
+Private and room text messages may also contain `reply_to_message_id`, but the
+target must exist in the same conversation.
 
 Binary content is never sent over TCP or WebSocket. The browser uploads one
 file to `POST /api/upload`; the gateway validates the session, MIME type, size,
@@ -114,22 +125,32 @@ be committed or logged, and is compared in constant time. A normal user token
 without this gateway credential cannot create file metadata. Clients must use
 `POST /api/upload` instead.
 
-Private/file acknowledgements include `persistence_status: "stored"` and one
+Message acknowledgements retain `type: "ok"`, add `action: "message_ack"`, and
+include `client_message_id`, the final `id`/`created_at`,
+`persistence_status: "stored"`, `idempotent_replay`, and one
 of these `fanout_status` values:
 
 - `attempted`: at least one target connection existed and the server called
   its asynchronous send operation;
 - `not_attempted_no_connection`: no target connection existed at that moment.
+- `not_attempted_idempotent_replay`: this request was a retry of an already
+  stored message, so no second live event was sent.
 
-The legacy human-readable messages (`private/file message sent/saved`) remain
-for compatibility, but clients should branch on the structured fields.
-Neither value proves socket delivery, device receipt, or user read status.
-Delivery and read receipts are planned separately.
+`persistence_status` and `fanout_status` never prove delivery. A receiving
+device explicitly sends `message_delivered`; an active conversation sends
+`message_read`, which also implies delivery. Receipts are keyed by message,
+recipient, and the current session-token digest. `message_receipt` reports
+`delivered_device_count` and aggregate `read` to all live devices of the
+participants. Raw session tokens are never stored in receipt rows.
 
-Live private/file events are currently sent to the recipient's connected
-devices, not echoed to the sender's other devices. All devices can recover the
-persisted record through history. Cross-device live synchronization is a
-later message-lifecycle feature.
+Live message events and history items preserve the existing message ID and add
+`client_message_id`, `reply_to_message_id`, `reply_sender`, `reply_preview`,
+`reply_recalled`, `recalled_at`, `delivered_device_count`, and `read`. Newly
+stored private/file events are also echoed to the sender's other devices.
+Only the sender may recall a message, and only through server time
+`created_at + 120` seconds. Recall keeps identity/time, clears visible content
+and the file reference, and synchronizes `message_recalled` to the sender's
+devices and current online conversation participants.
 
 The stored `url` field is a resource locator, not an authorization boundary.
 Clients must not fetch it directly. To preview or download a file, they send an

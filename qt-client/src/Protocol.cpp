@@ -4,6 +4,7 @@
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QUuid>
 
 namespace
 {
@@ -46,6 +47,13 @@ QByteArray buildLogin(const QString& username, const QString& password)
   return buildLine(object);
 }
 
+QByteArray buildAuthenticate(const QString& token)
+{
+  QJsonObject object = baseObject("authenticate");
+  object.insert("token", token);
+  return buildLine(object);
+}
+
 QByteArray buildLogout()
 {
   return buildLine(baseObject("logout"));
@@ -56,11 +64,22 @@ QByteArray buildUsersRequest()
   return buildLine(baseObject("users"));
 }
 
-QByteArray buildPrivateMessage(const QString& target, const QString& message)
+QByteArray buildPrivateMessage(const QString& target,
+                               const QString& message,
+                               const QString& clientMessageId,
+                               qint64 replyToMessageId)
 {
   QJsonObject object = baseObject("private");
   object.insert("target", target);
   object.insert("message", message);
+  object.insert("client_message_id",
+                clientMessageId.isEmpty()
+                    ? QUuid::createUuid().toString(QUuid::WithoutBraces)
+                    : clientMessageId);
+  if (replyToMessageId > 0)
+  {
+    object.insert("reply_to_message_id", QString::number(replyToMessageId));
+  }
   const QByteArray line = buildLine(object);
   qDebug() << "Private message JSON line:" << line
            << "endsWithNewline:" << line.endsWith('\n');
@@ -88,11 +107,36 @@ QByteArray buildLeaveRoom(const QString& room)
   return buildLine(object);
 }
 
-QByteArray buildRoomMessage(const QString& room, const QString& message)
+QByteArray buildRoomMessage(const QString& room,
+                            const QString& message,
+                            const QString& clientMessageId,
+                            qint64 replyToMessageId)
 {
   QJsonObject object = baseObject("room_msg");
   object.insert("room", room);
   object.insert("message", message);
+  object.insert("client_message_id",
+                clientMessageId.isEmpty()
+                    ? QUuid::createUuid().toString(QUuid::WithoutBraces)
+                    : clientMessageId);
+  if (replyToMessageId > 0)
+  {
+    object.insert("reply_to_message_id", QString::number(replyToMessageId));
+  }
+  return buildLine(object);
+}
+
+QByteArray buildMessageReceipt(qint64 messageId, bool read)
+{
+  QJsonObject object = baseObject(read ? "message_read" : "message_delivered");
+  object.insert("message_id", QString::number(messageId));
+  return buildLine(object);
+}
+
+QByteArray buildRecallMessage(qint64 messageId)
+{
+  QJsonObject object = baseObject("recall_message");
+  object.insert("message_id", QString::number(messageId));
   return buildLine(object);
 }
 
@@ -163,6 +207,13 @@ qint64 int64Value(const QJsonObject& object, const QString& key, qint64 fallback
   }
 
   return fallback;
+}
+
+bool boolValue(const QJsonObject& object, const QString& key)
+{
+  const QJsonValue value = object.value(key);
+  return value.isBool() ? value.toBool()
+                        : value.isString() && value.toString() == "true";
 }
 
 }  // namespace Protocol

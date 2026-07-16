@@ -83,6 +83,15 @@ struct Message
   std::string messageType;
   std::string fileId;
   FileRecord file;
+  std::string clientMessageId;
+  int64_t replyToMessageId;
+  std::string replySender;
+  std::string replyPreview;
+  bool replyRecalled;
+  int64_t recalledAt;
+  int deliveredDeviceCount;
+  bool read;
+  std::string payloadDigest;
 };
 
 class ChatStorage
@@ -162,17 +171,57 @@ class ChatStorage
                           const std::string& content,
                           int64_t timestamp,
                           int64_t* insertedId = NULL);
+  bool savePrivateMessage(const std::string& sender,
+                          const std::string& receiver,
+                          const std::string& content,
+                          const std::string& clientMessageId,
+                          int64_t replyToMessageId,
+                          int64_t timestamp,
+                          Message* message,
+                          bool* inserted,
+                          std::string* error);
   bool savePrivateFileMessage(const std::string& sender,
                               const std::string& receiver,
                               const std::string& fileId,
                               int64_t timestamp,
                               int64_t* insertedId = NULL);
+  bool savePrivateFileMessage(const std::string& sender,
+                              const std::string& receiver,
+                              const std::string& fileId,
+                              const std::string& clientMessageId,
+                              int64_t timestamp,
+                              Message* message,
+                              bool* inserted,
+                              std::string* error);
 
   bool saveRoomMessage(const std::string& roomId,
                        const std::string& sender,
                        const std::string& content,
                        int64_t timestamp,
                        int64_t* insertedId = NULL);
+  bool saveRoomMessage(const std::string& roomId,
+                       const std::string& sender,
+                       const std::string& content,
+                       const std::string& clientMessageId,
+                       int64_t replyToMessageId,
+                       int64_t timestamp,
+                       Message* message,
+                       bool* inserted,
+                       std::string* error);
+
+  bool findMessage(int64_t messageId, Message* message);
+  bool recordMessageReceipt(int64_t messageId,
+                            int64_t userId,
+                            const std::string& sessionId,
+                            bool read,
+                            int64_t timestamp,
+                            Message* message,
+                            std::string* error);
+  bool recallMessage(const std::string& sender,
+                     int64_t messageId,
+                     int64_t timestamp,
+                     Message* message,
+                     std::string* error);
 
   std::vector<Message> loadPrivateHistory(const std::string& userA,
                                           const std::string& userB,

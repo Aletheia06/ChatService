@@ -6,8 +6,10 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QUuid>
 #include <QSslCertificate>
 #include <QSslConfiguration>
+#include <QTimer>
 
 ChatClient::ChatClient(QObject* parent)
   : QObject(parent),
@@ -37,6 +39,10 @@ void ChatClient::connectToServer(const QString& host,
                                  quint16 port,
                                  const QString& caCertificatePath)
 {
+  serverHost_ = host;
+  serverPort_ = port;
+  caCertificatePath_ = caCertificatePath;
+  manualDisconnect_ = false;
   buffer_.clear();
   resetLoginState();
   tlsFailureReported_ = false;
@@ -72,6 +78,8 @@ void ChatClient::connectToServer(const QString& host,
 
 void ChatClient::disconnectFromServer()
 {
+  manualDisconnect_ = true;
+  reconnecting_ = false;
   if (socket_->state() == QAbstractSocket::UnconnectedState)
   {
     return;
@@ -103,10 +111,21 @@ void ChatClient::requestUsers()
   sendLine(Protocol::buildUsersRequest());
 }
 
-void ChatClient::sendPrivateMessage(const QString& target, const QString& message)
+QString ChatClient::sendPrivateMessage(const QString& target,
+                                       const QString& message,
+                                       qint64 replyToMessageId)
 {
   qDebug() << "ChatClient sending private message to target:" << target;
-  sendLine(Protocol::buildPrivateMessage(target, message));
+  const QString clientMessageId =
+      QUuid::createUuid().toString(QUuid::WithoutBraces);
+  pendingMessageOwner_ = currentUsername_;
+  const QByteArray line = Protocol::buildPrivateMessage(target,
+                                                        message,
+                                                        clientMessageId,
+                                                        replyToMessageId);
+  pendingMessages_.insert(clientMessageId, line);
+  sendLine(line);
+  return clientMessageId;
 }
 
 void ChatClient::createRoom(const QString& room)
@@ -124,9 +143,36 @@ void ChatClient::leaveRoom(const QString& room)
   sendLine(Protocol::buildLeaveRoom(room));
 }
 
-void ChatClient::sendRoomMessage(const QString& room, const QString& message)
+QString ChatClient::sendRoomMessage(const QString& room,
+                                    const QString& message,
+                                    qint64 replyToMessageId)
 {
-  sendLine(Protocol::buildRoomMessage(room, message));
+  const QString clientMessageId =
+      QUuid::createUuid().toString(QUuid::WithoutBraces);
+  pendingMessageOwner_ = currentUsername_;
+  const QByteArray line = Protocol::buildRoomMessage(room,
+                                                     message,
+                                                     clientMessageId,
+                                                     replyToMessageId);
+  pendingMessages_.insert(clientMessageId, line);
+  sendLine(line);
+  return clientMessageId;
+}
+
+void ChatClient::recallMessage(qint64 messageId)
+{
+  if (messageId > 0)
+  {
+    sendLine(Protocol::buildRecallMessage(messageId));
+  }
+}
+
+void ChatClient::markMessageRead(qint64 messageId)
+{
+  if (messageId > 0)
+  {
+    sendLine(Protocol::buildMessageReceipt(messageId, true));
+  }
 }
 
 void ChatClient::requestPrivateHistory(const QString& peer, int limit)
@@ -141,14 +187,33 @@ void ChatClient::requestRoomHistory(const QString& room, int limit)
 
 void ChatClient::onEncrypted()
 {
-  emit connected();
+  if (reconnecting_ && !sessionToken_.isEmpty())
+  {
+    sendLine(Protocol::buildAuthenticate(sessionToken_));
+  }
+  else
+  {
+    emit connected();
+  }
 }
 
 void ChatClient::onDisconnected()
 {
+  const bool shouldReconnect = !manualDisconnect_ && !sessionToken_.isEmpty();
   resetLoginState();
   buffer_.clear();
   emit disconnected();
+  if (shouldReconnect)
+  {
+    QTimer::singleShot(1000, this, [this]() {
+      if (!manualDisconnect_ && !sessionToken_.isEmpty() &&
+          socket_->state() == QAbstractSocket::UnconnectedState)
+      {
+        reconnecting_ = true;
+        connectToServer(serverHost_, serverPort_, caCertificatePath_);
+      }
+    });
+  }
 }
 
 void ChatClient::onReadyRead()
@@ -248,15 +313,40 @@ void ChatClient::handleObject(const QJsonObject& object)
       emit loginFailed(Protocol::stringValue(object, "message"));
       return;
     }
-    currentUsername_ = Protocol::stringValue(object, "username");
+    const bool restoredConnection = reconnecting_;
+    const QString restoredUsername = Protocol::stringValue(object, "username");
+    if (!pendingMessageOwner_.isEmpty() &&
+        pendingMessageOwner_ != restoredUsername)
+    {
+      pendingMessages_.clear();
+    }
+    currentUsername_ = restoredUsername;
+    sessionToken_ = Protocol::stringValue(object, "token");
+    pendingMessageOwner_ = currentUsername_;
     pendingLoginUsername_.clear();
     loggedIn_ = true;
-    emit loginSucceeded(currentUsername_);
+    reconnecting_ = false;
+    if (restoredConnection)
+    {
+      emit sessionRestored();
+    }
+    else
+    {
+      emit loginSucceeded(currentUsername_);
+    }
+    for (const QByteArray& line : pendingMessages_)
+    {
+      sendLine(line);
+    }
     return;
   }
 
   if (type == "logout_result")
   {
+    pendingMessages_.clear();
+    pendingMessageOwner_.clear();
+    sessionToken_.clear();
+    reconnecting_ = false;
     resetLoginState();
     emit infoMessage("logged out");
     return;
@@ -265,6 +355,20 @@ void ChatClient::handleObject(const QJsonObject& object)
   if (type == "ok")
   {
     const QString message = Protocol::stringValue(object, "message");
+    if (Protocol::stringValue(object, "action") == "message_ack")
+    {
+      const QString clientMessageId =
+          Protocol::stringValue(object, "client_message_id");
+      pendingMessages_.remove(clientMessageId);
+      emit messageAcknowledged(
+          clientMessageId,
+          Protocol::int64Value(object, "id"),
+          Protocol::int64Value(object, "created_at"),
+          static_cast<int>(Protocol::int64Value(object,
+                                                "delivered_device_count")),
+          Protocol::boolValue(object, "read"));
+      return;
+    }
     qDebug() << "ChatClient received ok response:" << message;
     if (message.startsWith("logged in as "))
     {
@@ -277,6 +381,10 @@ void ChatClient::handleObject(const QJsonObject& object)
 
     if (message == "logged out")
     {
+      pendingMessages_.clear();
+      pendingMessageOwner_.clear();
+      sessionToken_.clear();
+      reconnecting_ = false;
       resetLoginState();
     }
 
@@ -287,6 +395,26 @@ void ChatClient::handleObject(const QJsonObject& object)
   if (type == "error")
   {
     const QString message = Protocol::stringValue(object, "message");
+    if (reconnecting_)
+    {
+      reconnecting_ = false;
+      sessionToken_.clear();
+      manualDisconnect_ = true;
+      const QList<QString> pendingIds = pendingMessages_.keys();
+      pendingMessages_.clear();
+      pendingMessageOwner_.clear();
+      for (const QString& clientMessageId : pendingIds)
+      {
+        emit messageRejected(clientMessageId);
+      }
+    }
+    if (Protocol::stringValue(object, "action") == "message_rejected")
+    {
+      const QString clientMessageId =
+          Protocol::stringValue(object, "client_message_id");
+      pendingMessages_.remove(clientMessageId);
+      emit messageRejected(clientMessageId);
+    }
     if (registrationPending_)
     {
       registrationPending_ = false;
@@ -313,18 +441,46 @@ void ChatClient::handleObject(const QJsonObject& object)
     const QString message = Protocol::stringValue(object, "message");
     const qint64 id = Protocol::int64Value(object, "id");
     const qint64 createdAt = Protocol::int64Value(object, "created_at");
+    if (id > 0 && from != currentUsername_)
+    {
+      sendLine(Protocol::buildMessageReceipt(id, false));
+    }
     qDebug() << "ChatClient received private event from:" << from;
-    emit privateMessageReceived(from, message, id, createdAt);
+    emit privateMessageReceived(from, message, id, createdAt, object);
     return;
   }
 
   if (type == "room")
   {
+    const QString from = Protocol::stringValue(object, "from");
+    const qint64 id = Protocol::int64Value(object, "id");
+    if (id > 0 && from != currentUsername_)
+    {
+      sendLine(Protocol::buildMessageReceipt(id, false));
+    }
     emit roomMessageReceived(Protocol::stringValue(object, "room"),
-                             Protocol::stringValue(object, "from"),
+                             from,
                              Protocol::stringValue(object, "message"),
-                             Protocol::int64Value(object, "id"),
-                             Protocol::int64Value(object, "created_at"));
+                             id,
+                             Protocol::int64Value(object, "created_at"),
+                             object);
+    return;
+  }
+
+  if (type == "message_receipt")
+  {
+    emit messageReceiptReceived(
+        Protocol::int64Value(object, "message_id"),
+        static_cast<int>(Protocol::int64Value(object,
+                                              "delivered_device_count")),
+        Protocol::boolValue(object, "read"));
+    return;
+  }
+
+  if (type == "message_recalled")
+  {
+    emit messageRecalled(Protocol::int64Value(object, "message_id"),
+                         Protocol::int64Value(object, "recalled_at"));
     return;
   }
 

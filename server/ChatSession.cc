@@ -123,7 +123,9 @@ void ChatSession::handleRequest(const JsonObject& request)
   {
     server_->sendPrivate(shared_from_this(),
                          fieldOrEmpty(request, "target"),
-                         fieldOrEmpty(request, "message"));
+                         fieldOrEmpty(request, "message"),
+                         fieldOrEmpty(request, "client_message_id"),
+                         fieldOrEmpty(request, "reply_to_message_id"));
   }
   else if (type == "create_room")
   {
@@ -141,7 +143,9 @@ void ChatSession::handleRequest(const JsonObject& request)
   {
     server_->sendRoomMessage(shared_from_this(),
                              fieldOrEmpty(request, "room"),
-                             fieldOrEmpty(request, "message"));
+                             fieldOrEmpty(request, "message"),
+                             fieldOrEmpty(request, "client_message_id"),
+                             fieldOrEmpty(request, "reply_to_message_id"));
   }
   else if (type == "register_file")
   {
@@ -155,7 +159,19 @@ void ChatSession::handleRequest(const JsonObject& request)
   {
     server_->sendFileMessage(shared_from_this(),
                              fieldOrEmpty(request, "target"),
-                             fieldOrEmpty(request, "file_id"));
+                             fieldOrEmpty(request, "file_id"),
+                             fieldOrEmpty(request, "client_message_id"));
+  }
+  else if (type == "message_delivered" || type == "message_read")
+  {
+    server_->updateMessageReceipt(shared_from_this(),
+                                  fieldOrEmpty(request, "message_id"),
+                                  type == "message_read");
+  }
+  else if (type == "recall_message")
+  {
+    server_->recallMessage(shared_from_this(),
+                           fieldOrEmpty(request, "message_id"));
   }
   else if (type == "history_private")
   {

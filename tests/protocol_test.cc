@@ -71,7 +71,8 @@ int main()
           "PRIVATE bob hello there", &line, &error) ||
       !parseLine(line, &object) ||
       object["target"] != "bob" ||
-      object["message"] != "hello there")
+      object["message"] != "hello there" ||
+      object["client_message_id"].empty())
   {
     return 1;
   }
@@ -81,7 +82,8 @@ int main()
       !parseLine(line, &object) ||
       object["type"] != "room_msg" ||
       object["room"] != "lobby" ||
-      object["message"] != "hello room")
+      object["message"] != "hello room" ||
+      object["client_message_id"].empty())
   {
     return 1;
   }

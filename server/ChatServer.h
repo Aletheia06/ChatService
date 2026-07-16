@@ -63,20 +63,30 @@ class ChatServer
                    const std::string& target);
   void sendPrivate(const ChatSessionPtr& session,
                    const std::string& target,
-                   const std::string& message);
+                   const std::string& message,
+                   const std::string& clientMessageId,
+                   const std::string& replyToMessageId);
   void registerFile(const ChatSessionPtr& session,
                     const JsonObject& request);
   void authorizeFileDownload(const ChatSessionPtr& session,
                              const JsonObject& request);
   void sendFileMessage(const ChatSessionPtr& session,
                        const std::string& target,
-                       const std::string& fileId);
+                       const std::string& fileId,
+                       const std::string& clientMessageId);
   void createRoom(const ChatSessionPtr& session, const std::string& room);
   void joinRoom(const ChatSessionPtr& session, const std::string& room);
   void leaveRoom(const ChatSessionPtr& session, const std::string& room);
   void sendRoomMessage(const ChatSessionPtr& session,
                        const std::string& room,
-                       const std::string& message);
+                       const std::string& message,
+                       const std::string& clientMessageId,
+                       const std::string& replyToMessageId);
+  void updateMessageReceipt(const ChatSessionPtr& session,
+                            const std::string& messageId,
+                            bool read);
+  void recallMessage(const ChatSessionPtr& session,
+                     const std::string& messageId);
   void sendPrivateHistory(const ChatSessionPtr& session,
                           const std::string& peer,
                           const std::string& limitText,

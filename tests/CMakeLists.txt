@@ -30,3 +30,11 @@ add_executable(chat_auth_storage_test
 target_link_libraries(chat_auth_storage_test PRIVATE chat_storage)
 
 add_test(NAME chat_auth_storage_test COMMAND chat_auth_storage_test)
+
+add_executable(chat_message_lifecycle_storage_test
+  message_lifecycle_storage_test.cc
+)
+target_link_libraries(chat_message_lifecycle_storage_test PRIVATE chat_storage)
+
+add_test(NAME chat_message_lifecycle_storage_test
+  COMMAND chat_message_lifecycle_storage_test)

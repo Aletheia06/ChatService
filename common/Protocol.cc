@@ -253,6 +253,8 @@ bool buildRequestFromCommand(const std::string& line,
     object["type"] = "private";
     object["target"] = target;
     object["message"] = message;
+    object["client_message_id"] =
+        "cli-" + std::to_string(currentTimeMicros());
     return finishObject(object, jsonLine);
   }
 
@@ -314,6 +316,8 @@ bool buildRequestFromCommand(const std::string& line,
     object["type"] = "room_msg";
     object["room"] = room;
     object["message"] = message;
+    object["client_message_id"] =
+        "cli-" + std::to_string(currentTimeMicros());
     return finishObject(object, jsonLine);
   }
 

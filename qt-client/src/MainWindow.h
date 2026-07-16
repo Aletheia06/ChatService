@@ -5,6 +5,7 @@
 
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QMainWindow>
 #include <QSet>
 #include <QString>
@@ -52,25 +53,47 @@ class MainWindow : public QMainWindow
   void handlePrivateMessage(const QString& from,
                             const QString& message,
                             qint64 id,
-                            qint64 createdAt);
+                            qint64 createdAt,
+                            const QJsonObject& metadata);
   void handleRoomMessage(const QString& room,
                          const QString& from,
                          const QString& message,
                          qint64 id,
-                         qint64 createdAt);
+                         qint64 createdAt,
+                         const QJsonObject& metadata);
+  void handleMessageReceipt(qint64 messageId,
+                            int deliveredDeviceCount,
+                            bool read);
+  void handleMessageRecalled(qint64 messageId, qint64 recalledAt);
+  void handleMessageAcknowledged(const QString& clientMessageId,
+                                 qint64 messageId,
+                                 qint64 createdAt,
+                                 int deliveredDeviceCount,
+                                 bool read);
+  void handleMessageRejected(const QString& clientMessageId);
   void handlePrivateHistory(const QString& peer, const QJsonArray& messages);
   void handleRoomHistory(const QString& room, const QJsonArray& messages);
   void handleDisconnected();
+  void handleSessionRestored();
 
  private:
   struct ChatMessage
   {
     qint64 id = 0;
+    QString clientMessageId;
     QString sender;
     QString receiver;
     QString room;
     QString content;
     qint64 createdAt = 0;
+    qint64 replyToMessageId = 0;
+    QString replySender;
+    QString replyPreview;
+    bool replyRecalled = false;
+    qint64 recalledAt = 0;
+    int deliveredDeviceCount = 0;
+    bool read = false;
+    bool failed = false;
     MessageBubble::Kind kind = MessageBubble::Kind::Other;
     QString dedupeKey;
   };
@@ -144,6 +167,9 @@ class MainWindow : public QMainWindow
   QString pendingCreateRoom_;
   QString pendingJoinRoom_;
   QString pendingLeaveRoom_;
+  qint64 replyToMessageId_ = 0;
+  QString replySender_;
+  QString replyPreview_;
   qint64 localMessageSequence_;
 };
 

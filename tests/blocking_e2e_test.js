@@ -152,17 +152,20 @@ async function main() {
 
     await expectError(
       bob,
-      { type: 'private', target: aliceName, message: 'blocked text' },
+      { type: 'private', target: aliceName, message: 'blocked text',
+        client_message_id: `blocked-bob-${suffix}` },
       /accepted friends/
     );
     await expectError(
       alice,
-      { type: 'private', target: bobName, message: 'blocker text' },
+      { type: 'private', target: bobName, message: 'blocker text',
+        client_message_id: `blocked-alice-${suffix}` },
       /accepted friends/
     );
     await expectError(
       bob,
-      { type: 'file_message', target: aliceName, file_id: 'missing' },
+      { type: 'file_message', target: aliceName, file_id: 'missing',
+        client_message_id: `blocked-file-${suffix}` },
       /accepted friends/
     );
     await expectError(

@@ -53,7 +53,11 @@ const state = {
   sessions: [],
   rooms: new Set(),
   conversations: new Map(),
+  pendingMessages: new Map(),
   pendingUploads: new Map(),
+  replyTarget: null,
+  reconnectTimer: null,
+  intentionalClose: false,
   pendingRoomAction: null,
   roomDialogMode: null,
   localMessageSequence: 0,
@@ -216,6 +220,31 @@ function conversationKey(type, id) {
 function nextLocalMessageKey() {
   state.localMessageSequence += 1;
   return `local:${state.localMessageSequence}`;
+}
+
+function generateClientMessageId() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return window.crypto.randomUUID();
+  }
+  return `${state.username}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function isTrue(value) {
+  return value === true || value === 'true';
+}
+
+function lifecycleFromWire(message) {
+  return {
+    clientMessageId: message.client_message_id || '',
+    replyToMessageId: Number(message.reply_to_message_id || 0),
+    replySender: message.reply_sender || '',
+    replyPreview: message.reply_preview || '',
+    replyRecalled: isTrue(message.reply_recalled),
+    recalledAt: Number(message.recalled_at || 0),
+    deliveredDeviceCount: Number(message.delivered_device_count || 0),
+    read: isTrue(message.read),
+    persistenceStatus: message.persistence_status || 'stored'
+  };
 }
 
 function getConversation(type, id) {
@@ -552,10 +581,22 @@ function appendBubble(message) {
   const sender = document.createElement('div');
   sender.className = 'message-sender';
   sender.textContent = message.sender || '';
+  bubble.appendChild(sender);
 
   const text = document.createElement('div');
   text.className = 'message-text';
-  if (message.file) {
+  if (message.replyToMessageId) {
+    const reply = document.createElement('div');
+    reply.className = 'message-reply';
+    reply.textContent = message.replyRecalled
+      ? 'Original message was recalled'
+      : `${message.replySender || 'Message'}: ${message.replyPreview || '[Unavailable]'}`;
+    bubble.appendChild(reply);
+  }
+  if (message.recalledAt) {
+    text.classList.add('recalled');
+    text.textContent = 'This message was recalled';
+  } else if (message.file) {
     if (message.file.url &&
         Number(message.file.expiresAt) <= Math.floor(Date.now() / 1000)) {
       message.file.url = '';
@@ -605,9 +646,53 @@ function appendBubble(message) {
 
   const time = document.createElement('div');
   time.className = 'message-time';
-  time.textContent = formatTime(message.createdAt);
+  let status = '';
+  if (message.kind === MESSAGE_KIND.MINE) {
+    status = message.read
+      ? ' · Read'
+      : message.deliveredDeviceCount > 0
+        ? ` · Delivered to ${message.deliveredDeviceCount} device(s)`
+        : message.persistenceStatus === 'stored'
+          ? ' · Stored'
+          : message.persistenceStatus === 'failed'
+            ? ' · Failed'
+          : ' · Sending';
+  }
+  time.textContent = `${formatTime(message.createdAt)}${status}`;
 
-  bubble.append(sender, text, time);
+  const actions = document.createElement('div');
+  actions.className = 'message-actions';
+  if (message.id && !message.recalledAt && !message.file) {
+    const replyButton = document.createElement('button');
+    replyButton.type = 'button';
+    replyButton.textContent = 'Reply';
+    replyButton.addEventListener('click', () => {
+      state.replyTarget = {
+        id: message.id,
+        sender: message.sender,
+        preview: message.content || '[Message]'
+      };
+      setActionStatus(`Replying to ${message.sender}: ${message.content || '[Message]'}`);
+      elements.messageInput.focus();
+    });
+    actions.appendChild(replyButton);
+  }
+  if (message.id && message.kind === MESSAGE_KIND.MINE &&
+      !message.recalledAt &&
+      Math.floor(Date.now() / 1000) <= Number(message.createdAt || 0) + 120) {
+    const recallButton = document.createElement('button');
+    recallButton.type = 'button';
+    recallButton.textContent = 'Recall';
+    recallButton.addEventListener('click', () => {
+      sendMessage('recall_message', { message_id: message.id });
+    });
+    actions.appendChild(recallButton);
+  }
+
+  bubble.append(text, time);
+  if (actions.childNodes.length > 0) {
+    bubble.appendChild(actions);
+  }
   row.appendChild(bubble);
   elements.messages.appendChild(row);
 }
@@ -636,6 +721,22 @@ function addMessageToConversation(type, id, message, renderIfActive, markUnread)
     createdAt: message.createdAt || Math.floor(Date.now() / 1000),
     dedupeKey: message.dedupeKey || (message.id ? `db:${message.id}` : nextLocalMessageKey())
   };
+
+  if (stored.clientMessageId) {
+    const existing = conversation.messages.find(
+      (item) => item.clientMessageId === stored.clientMessageId
+    );
+    if (existing) {
+      conversation.messageKeys.delete(existing.dedupeKey);
+      Object.assign(existing, stored);
+      existing.dedupeKey = stored.id ? `db:${stored.id}` : existing.dedupeKey;
+      conversation.messageKeys.add(existing.dedupeKey);
+      if (isActiveConversation(type, id) && renderIfActive) {
+        renderMessages();
+      }
+      return false;
+    }
+  }
 
   if (conversation.messageKeys.has(stored.dedupeKey)) {
     return false;
@@ -700,6 +801,129 @@ function sendMessage(type, payload = {}) {
 
   state.ws.send(JSON.stringify({ type, ...payload }));
   return true;
+}
+
+function sendTrackedMessage(type, payload, meta) {
+  if (!sendMessage(type, payload)) {
+    return false;
+  }
+  state.pendingMessages.set(payload.client_message_id, { type, payload, meta });
+  return true;
+}
+
+function resendPendingMessages() {
+  for (const pending of state.pendingMessages.values()) {
+    sendMessage(pending.type, pending.payload);
+  }
+}
+
+function acknowledgeIncomingMessage(message, conversationType, conversationId) {
+  if (!message.id || message.from === state.username || message.sender === state.username) {
+    return;
+  }
+  sendMessage('message_delivered', { message_id: message.id });
+  if (isActiveConversation(conversationType, conversationId)) {
+    sendMessage('message_read', { message_id: message.id });
+  }
+}
+
+function markConversationRead(conversation) {
+  for (const message of conversation.messages) {
+    if (message.id && message.kind === MESSAGE_KIND.OTHER && !message.readSent) {
+      message.readSent = true;
+      sendMessage('message_read', { message_id: message.id });
+    }
+  }
+}
+
+function handleMessageAck(message) {
+  const clientMessageId = message.client_message_id || '';
+  const pending = state.pendingMessages.get(clientMessageId);
+  if (!pending) {
+    return;
+  }
+  state.pendingMessages.delete(clientMessageId);
+  const conversation = getConversation(pending.meta.conversationType,
+                                       pending.meta.conversationId);
+  const localKey = `client:${clientMessageId}`;
+  const stored = conversation.messages.find(
+    (item) => item.clientMessageId === clientMessageId
+  );
+  if (stored) {
+    conversation.messageKeys.delete(localKey);
+    stored.id = message.id;
+    stored.createdAt = message.created_at || stored.createdAt;
+    stored.dedupeKey = `db:${message.id}`;
+    Object.assign(stored, lifecycleFromWire(message));
+    conversation.messageKeys.add(stored.dedupeKey);
+  }
+
+  const upload = state.pendingUploads.get(message.file_id);
+  if (upload) {
+    state.pendingUploads.delete(message.file_id);
+    addMessageToConversation(CONVERSATION.PRIVATE, upload.target, {
+      id: message.id,
+      clientMessageId,
+      sender: `Me -> ${upload.target}`,
+      file: fileFromMessage(message),
+      createdAt: message.created_at,
+      kind: MESSAGE_KIND.MINE,
+      ...lifecycleFromWire(message)
+    }, true, false);
+  }
+  renderMessages();
+  setActionStatus(message.idempotent_replay === 'true'
+    ? 'Message retry confirmed without duplication.'
+    : 'Message stored.');
+}
+
+function handleMessageReceipt(message) {
+  for (const conversation of state.conversations.values()) {
+    const stored = conversation.messages.find(
+      (item) => String(item.id) === String(message.message_id)
+    );
+    if (stored) {
+      stored.deliveredDeviceCount = Number(message.delivered_device_count || 0);
+      stored.read = isTrue(message.read);
+    }
+  }
+  renderMessages();
+}
+
+function handleMessageRejected(message) {
+  const clientMessageId = message.client_message_id || '';
+  state.pendingMessages.delete(clientMessageId);
+  for (const conversation of state.conversations.values()) {
+    const stored = conversation.messages.find(
+      (item) => item.clientMessageId === clientMessageId
+    );
+    if (stored) {
+      stored.persistenceStatus = 'failed';
+    }
+  }
+  for (const [fileId, upload] of state.pendingUploads.entries()) {
+    if (upload.clientMessageId === clientMessageId) {
+      state.pendingUploads.delete(fileId);
+    }
+  }
+  renderMessages();
+}
+
+function handleMessageRecalled(message) {
+  for (const conversation of state.conversations.values()) {
+    for (const stored of conversation.messages) {
+      if (String(stored.id) === String(message.message_id)) {
+        stored.recalledAt = Number(message.recalled_at || 0);
+        stored.content = '';
+        stored.file = null;
+      }
+      if (String(stored.replyToMessageId) === String(message.message_id)) {
+        stored.replyRecalled = true;
+        stored.replyPreview = '';
+      }
+    }
+  }
+  renderMessages();
 }
 
 function hasCurrentCall() {
@@ -1119,6 +1343,9 @@ function selectConversation(type, id) {
     return;
   }
 
+  if (!isActiveConversation(type, id)) {
+    state.replyTarget = null;
+  }
   const conversation = getConversation(type, id);
   conversation.unreadCount = 0;
   state.current = { type, id };
@@ -1131,6 +1358,7 @@ function selectConversation(type, id) {
 
   refreshAllLists();
   requestHistoryIfNeeded(conversation);
+  markConversationRead(conversation);
   renderMessages();
   setActionStatus(conversationTitle(type, id));
   elements.messageInput.focus();
@@ -1192,6 +1420,7 @@ function connectAndLogin(username, password, mode = 'login', token = '') {
     state.loggedIn = false;
     state.pendingUsername = '';
     state.pendingPassword = '';
+    state.ws = null;
     if (hasCurrentCall()) {
       finishCall('Disconnected from server. The call was ended.', true);
     } else {
@@ -1205,6 +1434,12 @@ function connectAndLogin(username, password, mode = 'login', token = '') {
       setLoginStatus('Disconnected from server.', true);
     } else {
       appendSystemMessage('Disconnected from server.');
+      if (state.token && state.reconnectTimer === null) {
+        state.reconnectTimer = window.setTimeout(() => {
+          state.reconnectTimer = null;
+          connectAndLogin('', '', 'authenticate', state.token);
+        }, 1000);
+      }
     }
   });
 
@@ -1241,6 +1476,10 @@ function handleRegisterClick() {
 }
 
 function showMainWindow(username, token = '') {
+  if (state.reconnectTimer !== null) {
+    window.clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
   state.username = username;
   if (token) {
     state.token = token;
@@ -1260,6 +1499,7 @@ function showMainWindow(username, token = '') {
   sendMessage('friend_requests');
   sendMessage('blocked_users');
   sendMessage('list_sessions');
+  resendPendingMessages();
 }
 
 function handleLoginOrMainError(message) {
@@ -1364,6 +1604,9 @@ function handleServerMessage(message) {
 
   if (type === SERVER_TYPES.ERROR || type === SERVER_TYPES.GATEWAY_ERROR) {
     const text = message.message || 'Unknown error';
+    if (message.action === 'message_rejected') {
+      handleMessageRejected(message);
+    }
     state.pendingRoomAction = null;
     handleLoginOrMainError(text);
     return;
@@ -1443,6 +1686,16 @@ function handleServerMessage(message) {
     return;
   }
 
+  if (type === SERVER_TYPES.MESSAGE_RECEIPT) {
+    handleMessageReceipt(message);
+    return;
+  }
+
+  if (type === SERVER_TYPES.MESSAGE_RECALLED) {
+    handleMessageRecalled(message);
+    return;
+  }
+
   if (type === SERVER_TYPES.HISTORY_PRIVATE) {
     handlePrivateHistory(message);
     return;
@@ -1458,6 +1711,11 @@ function handleServerMessage(message) {
 
 function handleOk(message) {
   const text = message.message || '';
+
+  if (message.action === 'message_ack') {
+    handleMessageAck(message);
+    return;
+  }
 
   if (text === 'connected' && !state.loggedIn) {
     return;
@@ -1505,26 +1763,6 @@ function handleOk(message) {
     return;
   }
 
-  if (text === 'private message sent' || text === 'private message saved') {
-    return;
-  }
-
-  if (text === 'file message sent' || text === 'file message saved') {
-    const pending = state.pendingUploads.get(message.file_id);
-    if (pending) {
-      state.pendingUploads.delete(message.file_id);
-      addMessageToConversation(CONVERSATION.PRIVATE, pending.target, {
-        id: message.id,
-        sender: `Me -> ${pending.target}`,
-        file: fileFromMessage(message),
-        createdAt: message.created_at,
-        kind: MESSAGE_KIND.MINE
-      }, true, false);
-    }
-    setActionStatus('File uploaded and sent.');
-    return;
-  }
-
   if (text) {
     appendSystemMessage(text);
   }
@@ -1561,14 +1799,21 @@ function handlePrivateMessage(message) {
     return;
   }
 
-  state.users.add(from);
-  addMessageToConversation(CONVERSATION.PRIVATE, from, {
+  const mine = from === state.username;
+  const peer = mine ? message.target : from;
+  if (!peer) {
+    return;
+  }
+  state.users.add(peer);
+  addMessageToConversation(CONVERSATION.PRIVATE, peer, {
     id: message.id,
-    sender: from,
+    sender: mine ? `Me -> ${peer}` : from,
     content: message.message || '',
     createdAt: message.created_at,
-    kind: MESSAGE_KIND.OTHER
-  }, true, true);
+    kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+    ...lifecycleFromWire(message)
+  }, true, !mine);
+  acknowledgeIncomingMessage(message, CONVERSATION.PRIVATE, peer);
 }
 
 function fileFromMessage(message) {
@@ -1651,13 +1896,20 @@ function handleFileMessage(message) {
   if (!from) {
     return;
   }
-  addMessageToConversation(CONVERSATION.PRIVATE, from, {
+  const mine = from === state.username;
+  const peer = mine ? message.target : from;
+  if (!peer) {
+    return;
+  }
+  addMessageToConversation(CONVERSATION.PRIVATE, peer, {
     id: message.id,
-    sender: from,
+    sender: mine ? `Me -> ${peer}` : from,
     file: fileFromMessage(message),
     createdAt: message.created_at,
-    kind: MESSAGE_KIND.OTHER
-  }, true, true);
+    kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+    ...lifecycleFromWire(message)
+  }, true, !mine);
+  acknowledgeIncomingMessage(message, CONVERSATION.PRIVATE, peer);
 }
 
 function handleRoomMessage(message) {
@@ -1667,18 +1919,17 @@ function handleRoomMessage(message) {
     return;
   }
 
-  if (from === state.username) {
-    return;
-  }
-
+  const mine = from === state.username;
   state.rooms.add(room);
   addMessageToConversation(CONVERSATION.ROOM, room, {
     id: message.id,
-    sender: from,
+    sender: mine ? 'Me' : from,
     content: message.message || '',
     createdAt: message.created_at,
-    kind: MESSAGE_KIND.OTHER
-  }, true, true);
+    kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+    ...lifecycleFromWire(message)
+  }, true, !mine);
+  acknowledgeIncomingMessage(message, CONVERSATION.ROOM, room);
 }
 
 function handlePrivateHistory(message) {
@@ -1693,7 +1944,8 @@ function handlePrivateHistory(message) {
     const sender = item.sender || '';
     const content = item.content || '';
     const file = fileFromMessage(item);
-    if (!sender || (!content && !file)) {
+    const lifecycle = lifecycleFromWire(item);
+    if (!sender || (!content && !file && !lifecycle.recalledAt)) {
       continue;
     }
     const mine = sender === state.username;
@@ -1703,9 +1955,13 @@ function handlePrivateHistory(message) {
       content,
       file,
       createdAt: item.created_at,
-      kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER
+      kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+      ...lifecycle
     }, false, false)) {
       added += 1;
+    }
+    if (!mine) {
+      acknowledgeIncomingMessage(item, CONVERSATION.PRIVATE, peer);
     }
   }
 
@@ -1727,7 +1983,8 @@ function handleRoomHistory(message) {
   for (const item of message.messages) {
     const sender = item.sender || '';
     const content = item.content || '';
-    if (!sender || !content) {
+    const lifecycle = lifecycleFromWire(item);
+    if (!sender || (!content && !lifecycle.recalledAt)) {
       continue;
     }
     const mine = sender === state.username;
@@ -1736,9 +1993,13 @@ function handleRoomHistory(message) {
       sender: mine ? 'Me' : sender,
       content,
       createdAt: item.created_at,
-      kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER
+      kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+      ...lifecycle
     }, false, false)) {
       added += 1;
+    }
+    if (!mine) {
+      acknowledgeIncomingMessage(item, CONVERSATION.ROOM, room);
     }
   }
 
@@ -1764,28 +2025,65 @@ function sendCurrentMessage(event) {
 
   if (state.current.type === CONVERSATION.PRIVATE) {
     const target = state.current.id;
-    if (!sendMessage('private', { target, message: text })) {
+    const clientMessageId = generateClientMessageId();
+    const payload = {
+      target,
+      message: text,
+      client_message_id: clientMessageId
+    };
+    if (state.replyTarget) {
+      payload.reply_to_message_id = state.replyTarget.id;
+    }
+    if (!sendTrackedMessage('private', payload, {
+      conversationType: CONVERSATION.PRIVATE,
+      conversationId: target
+    })) {
       return;
     }
     addMessageToConversation(CONVERSATION.PRIVATE, target, {
+      clientMessageId,
+      dedupeKey: `client:${clientMessageId}`,
       sender: `Me -> ${target}`,
       content: text,
       createdAt: Math.floor(Date.now() / 1000),
-      kind: MESSAGE_KIND.MINE
+      kind: MESSAGE_KIND.MINE,
+      persistenceStatus: 'pending',
+      replyToMessageId: state.replyTarget ? state.replyTarget.id : 0,
+      replySender: state.replyTarget ? state.replyTarget.sender : '',
+      replyPreview: state.replyTarget ? state.replyTarget.preview : ''
     }, true, false);
   } else if (state.current.type === CONVERSATION.ROOM) {
     const room = state.current.id;
-    if (!sendMessage('room_msg', { room, message: text })) {
+    const clientMessageId = generateClientMessageId();
+    const payload = {
+      room,
+      message: text,
+      client_message_id: clientMessageId
+    };
+    if (state.replyTarget) {
+      payload.reply_to_message_id = state.replyTarget.id;
+    }
+    if (!sendTrackedMessage('room_msg', payload, {
+      conversationType: CONVERSATION.ROOM,
+      conversationId: room
+    })) {
       return;
     }
     addMessageToConversation(CONVERSATION.ROOM, room, {
+      clientMessageId,
+      dedupeKey: `client:${clientMessageId}`,
       sender: 'Me',
       content: text,
       createdAt: Math.floor(Date.now() / 1000),
-      kind: MESSAGE_KIND.MINE
+      kind: MESSAGE_KIND.MINE,
+      persistenceStatus: 'pending',
+      replyToMessageId: state.replyTarget ? state.replyTarget.id : 0,
+      replySender: state.replyTarget ? state.replyTarget.sender : '',
+      replyPreview: state.replyTarget ? state.replyTarget.preview : ''
     }, true, false);
   }
 
+  state.replyTarget = null;
   elements.messageInput.value = '';
   elements.messageInput.focus();
   setActionStatus('Message sent.');
@@ -1816,10 +2114,20 @@ async function uploadCurrentFile() {
     const type = String(metadata.mime_type || '').startsWith('image/')
       ? 'image_message'
       : 'file_message';
-    state.pendingUploads.set(metadata.file_id, { target, metadata });
-    if (!sendMessage(type, {
+    const clientMessageId = generateClientMessageId();
+    state.pendingUploads.set(metadata.file_id, {
       target,
-      file_id: metadata.file_id
+      metadata,
+      clientMessageId
+    });
+    const payload = {
+      target,
+      file_id: metadata.file_id,
+      client_message_id: clientMessageId
+    };
+    if (!sendTrackedMessage(type, payload, {
+      conversationType: CONVERSATION.PRIVATE,
+      conversationId: target
     })) {
       state.pendingUploads.delete(metadata.file_id);
       return;
@@ -1851,7 +2159,13 @@ function finishLogout(message = 'Logged out.') {
   state.blockedUsers = [];
   renderBlockedUsers();
   state.sessions = [];
+  state.pendingMessages.clear();
   state.pendingUploads.clear();
+  state.replyTarget = null;
+  if (state.reconnectTimer !== null) {
+    window.clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
   state.rooms.clear();
   state.conversations.clear();
   state.localMessageSequence = 0;
