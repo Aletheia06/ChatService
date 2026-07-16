@@ -154,10 +154,11 @@ CHATSERVICE_DB_PATH=/var/lib/chatservice/chat_history.sqlite3 ./build/bin/chat_s
 这两个概念必须分开：
 
 - 当前仓库服务端监听地址在 `common/Config.h` 里配置为 `127.0.0.1:8888`。
-- Qt 客户端默认连接地址在 `qt-client/src/ClientConfig.h` 里配置，当前默认是 `47.109.187.23:8888`。
+- Qt 客户端默认连接本地 TLS 测试入口 `localhost:9443`。
 
-当前原生 TCP 协议仍是明文。后续 TLS 入口阶段完成前，不要把 `chat_server` 的监听器
-直接暴露到公网；Qt 默认地址只代表旧客户端配置，不代表当前仓库已具备安全公网入口。
+`chat_server` 的 8888 明文监听器只能保留在回环地址。Qt 使用 `QSslSocket` 严格校验
+证书链和主机名，再由 `tools/tls-proxy.js` 把 TLS 流量转发到回环监听器；没有明文回退。
+命令行客户端仍是固定回环地址的本地测试工具，不是公网客户端。当前云目标未知，未执行部署。
 
 ## Qt 图形客户端从 0 构建
 
@@ -224,7 +225,8 @@ cmake --build build-qt-client
 ## Qt 客户端使用方式
 
 普通用户打开客户端后需要输入用户名和密码登录。Host 和 Port 默认隐藏，默认连接
-`47.109.187.23:8888`。
+`localhost:9443`。本地自签测试 CA 可通过 `CHATSERVICE_CA_CERT` 指定；系统已信任的
+正式证书不需要该变量。
 
 如果需要连接本地测试服务端或其他服务器，点击登录页的 `Advanced Settings`，手动修改 Host 和 Port。
 

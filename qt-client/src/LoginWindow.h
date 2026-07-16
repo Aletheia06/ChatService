@@ -52,6 +52,7 @@ class LoginWindow : public QWidget
   QString pendingUsername_;
   QString pendingPassword_;
   bool pendingRegistration_;
+  bool connectionErrorShown_;
 };
 
 #endif  // CHAT_GUI_CLIENT_LOGINWINDOW_H

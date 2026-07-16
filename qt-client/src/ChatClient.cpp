@@ -6,17 +6,21 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QSslCertificate>
+#include <QSslConfiguration>
 
 ChatClient::ChatClient(QObject* parent)
   : QObject(parent),
-    socket_(new QTcpSocket(this)),
+    socket_(new QSslSocket(this)),
     registrationPending_(false),
-    loggedIn_(false)
+    loggedIn_(false),
+    tlsFailureReported_(false)
 {
-  connect(socket_, &QTcpSocket::connected, this, &ChatClient::onConnected);
-  connect(socket_, &QTcpSocket::disconnected, this, &ChatClient::onDisconnected);
-  connect(socket_, &QTcpSocket::readyRead, this, &ChatClient::onReadyRead);
-  connect(socket_, &QTcpSocket::errorOccurred, this, &ChatClient::onSocketError);
+  connect(socket_, &QSslSocket::encrypted, this, &ChatClient::onEncrypted);
+  connect(socket_, &QSslSocket::disconnected, this, &ChatClient::onDisconnected);
+  connect(socket_, &QSslSocket::readyRead, this, &ChatClient::onReadyRead);
+  connect(socket_, &QSslSocket::errorOccurred, this, &ChatClient::onSocketError);
+  connect(socket_, &QSslSocket::sslErrors, this, &ChatClient::onSslErrors);
 }
 
 QString ChatClient::username() const
@@ -29,17 +33,41 @@ bool ChatClient::isLoggedIn() const
   return loggedIn_;
 }
 
-void ChatClient::connectToServer(const QString& host, quint16 port)
+void ChatClient::connectToServer(const QString& host,
+                                 quint16 port,
+                                 const QString& caCertificatePath)
 {
   buffer_.clear();
   resetLoginState();
+  tlsFailureReported_ = false;
 
   if (socket_->state() != QAbstractSocket::UnconnectedState)
   {
     socket_->abort();
   }
 
-  socket_->connectToHost(host, port);
+  QSslConfiguration sslConfiguration = QSslConfiguration::defaultConfiguration();
+  sslConfiguration.setPeerVerifyMode(QSslSocket::VerifyPeer);
+
+  if (!caCertificatePath.isEmpty())
+  {
+    const QList<QSslCertificate> testAuthorities =
+        QSslCertificate::fromPath(caCertificatePath);
+    if (testAuthorities.isEmpty())
+    {
+      tlsFailureReported_ = true;
+      emit connectionError("TLS CA certificate could not be loaded");
+      return;
+    }
+
+    QList<QSslCertificate> authorities = sslConfiguration.caCertificates();
+    authorities.append(testAuthorities);
+    sslConfiguration.setCaCertificates(authorities);
+  }
+
+  socket_->setSslConfiguration(sslConfiguration);
+  socket_->setPeerVerifyName(host);
+  socket_->connectToHostEncrypted(host, port);
 }
 
 void ChatClient::disconnectFromServer()
@@ -111,7 +139,7 @@ void ChatClient::requestRoomHistory(const QString& room, int limit)
   sendLine(Protocol::buildRoomHistoryRequest(room, limit));
 }
 
-void ChatClient::onConnected()
+void ChatClient::onEncrypted()
 {
   emit connected();
 }
@@ -146,11 +174,28 @@ void ChatClient::onReadyRead()
 
 void ChatClient::onSocketError(QAbstractSocket::SocketError)
 {
+  if (tlsFailureReported_)
+  {
+    return;
+  }
   emit connectionError(socket_->errorString());
   if (!pendingLoginUsername_.isEmpty() && !loggedIn_)
   {
     emit loginFailed(socket_->errorString());
   }
+}
+
+void ChatClient::onSslErrors(const QList<QSslError>& errors)
+{
+  QStringList messages;
+  for (const QSslError& error : errors)
+  {
+    messages.append(error.errorString());
+  }
+
+  tlsFailureReported_ = true;
+  emit connectionError("TLS certificate validation failed: " + messages.join("; "));
+  socket_->abort();
 }
 
 void ChatClient::sendLine(const QByteArray& line)

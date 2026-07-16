@@ -127,7 +127,7 @@ planned authorized download flow is complete.
 - `web-client/` contains a plain HTML/CSS/JavaScript browser client.
 - `web-client/webrtc.js` owns browser media capture and `RTCPeerConnection` behavior.
 
-The repository server binds to `chatservice::kServerHost:chatservice::kServerPort` from `common/Config.h`, currently loopback `127.0.0.1:8888`. A later TLS-entry phase must define any public native-client endpoint; do not expose this plaintext listener directly.
+The repository server binds to `chatservice::kServerHost:chatservice::kServerPort` from `common/Config.h`, currently loopback `127.0.0.1:8888`. Keep that plaintext listener private. Native remote clients connect through the TLS entry in `tools/tls-proxy.js`; the checked-in proxy defaults to a local test listener and no cloud target is currently authorized.
 
 ## Directory Structure
 
@@ -280,9 +280,14 @@ By default the gateway listens on `127.0.0.1:9000` and connects to the chat serv
 
 ```sh
 CHATSERVICE_INTERNAL_SECRET='<same 32+ character value used by chat_server>' \
+WS_ALLOWED_ORIGINS='http://127.0.0.1:8080' \
 WS_HOST=127.0.0.1 WS_PORT=9000 \
 CHAT_TCP_HOST=127.0.0.1 CHAT_TCP_PORT=8888 npm start
 ```
+
+`WS_ALLOWED_ORIGINS` is mandatory for browser connections. It is a
+comma-separated list of exact HTTP(S) origins; missing origins, wildcards, and
+lookalike prefixes or suffixes are rejected during the upgrade handshake.
 
 The web client reuses the existing request and response names: `login`, `logout`, `users`, `private`, `create_room`, `join`, `leave`, `room_msg`, `history_private`, and `history_room`. The server has no room-list API, so the browser keeps joined rooms locally, just like the Qt client.
 
@@ -578,25 +583,32 @@ Start one or more CLI clients in other terminals:
 ./build/bin/chat_client
 ```
 
-The Qt GUI client defaults to `47.109.187.23:8888` from `qt-client/src/ClientConfig.h`. The login page hides host and port by default; use Advanced Settings to override them.
+The Qt GUI client defaults to the local TLS test entry at `localhost:9443` from
+`qt-client/src/ClientConfig.h`. For a locally generated CA, set
+`CHATSERVICE_CA_CERT` to its PEM certificate. Leave it unset for certificates
+already trusted by the operating system. The client validates both the chain
+and host name and has no plaintext fallback.
 
 Start the WebSocket gateway in another terminal:
 
 ```sh
 cd ws-gateway
 export CHATSERVICE_INTERNAL_SECRET='<same value used by chat_server>'
+export WS_ALLOWED_ORIGINS='http://127.0.0.1:8080'
 npm start
 ```
 
 With the default configuration, the gateway listens on `ws://127.0.0.1:9000` and connects to `127.0.0.1:8888` for the C++ server. In production, Nginx exposes the gateway through `/ws`; port 9000 remains private.
 
-Open the browser client locally by opening:
+Serve the browser client from the explicitly allowed local origin:
 
-```text
-web-client/index.html
+```sh
+python3 -m http.server 8080 --directory web-client
 ```
 
-When opened from disk, the login page falls back to `ws://localhost:9000` in Advanced Settings. When served through a domain, it automatically uses the current host plus `/ws`, such as `wss://chat.example.com/ws`.
+Opening the page directly from `file://` produces an opaque browser Origin and
+is intentionally rejected. When served through HTTP(S), the page derives the
+WebSocket URL from the current host and `/ws`.
 
 Example session:
 
@@ -629,13 +641,13 @@ Gateway:  127.0.0.1:9000
 Server:   127.0.0.1:8888 from the gateway
 ```
 
-Browser traffic should reach the loopback services through Nginx. The current
-native TCP protocol is plaintext; a public Qt/CLI endpoint must not be reopened
-until the planned TLS-entry phase is implemented:
+These historical values are invalid and must not be used. The current local
+transport shape is:
 
 ```text
 Browser -> HTTPS / WSS -> Nginx -> 127.0.0.1:9000 -> 127.0.0.1:8888
-Qt/CLI  -> planned TLS entry ---------------------------> 127.0.0.1:8888
+Qt      -> validated TLS entry ------------------------> 127.0.0.1:8888
+CLI     -> loopback-only plaintext test ---------------> 127.0.0.1:8888
 ```
 
 Deployment templates are stored under `deploy/`:

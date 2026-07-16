@@ -26,7 +26,8 @@ LoginWindow::LoginWindow(QWidget* parent)
     statusLabel_(nullptr),
     client_(new ChatClient()),
     mainWindow_(nullptr),
-    pendingRegistration_(false)
+    pendingRegistration_(false),
+    connectionErrorShown_(false)
 {
   buildUi();
 
@@ -74,9 +75,12 @@ void LoginWindow::onLoginClicked()
   pendingUsername_ = username;
   pendingPassword_ = password;
   pendingRegistration_ = false;
+  connectionErrorShown_ = false;
   setLoginEnabled(false);
-  setStatus("Connecting...");
-  client_->connectToServer(host, static_cast<quint16>(portSpinBox_->value()));
+  setStatus("Establishing secure connection...");
+  client_->connectToServer(host,
+                           static_cast<quint16>(portSpinBox_->value()),
+                           ClientConfig::caCertificatePath());
 }
 
 void LoginWindow::onRegisterClicked()
@@ -92,9 +96,12 @@ void LoginWindow::onRegisterClicked()
   pendingUsername_ = username;
   pendingPassword_ = password;
   pendingRegistration_ = true;
+  connectionErrorShown_ = false;
   setLoginEnabled(false);
-  setStatus("Connecting to register...");
-  client_->connectToServer(host, static_cast<quint16>(portSpinBox_->value()));
+  setStatus("Establishing secure connection to register...");
+  client_->connectToServer(host,
+                           static_cast<quint16>(portSpinBox_->value()),
+                           ClientConfig::caCertificatePath());
 }
 
 void LoginWindow::onSocketConnected()
@@ -144,6 +151,7 @@ void LoginWindow::onLoginFailed(const QString& message)
 
 void LoginWindow::onConnectionError(const QString& message)
 {
+  connectionErrorShown_ = true;
   setStatus("Connection error: " + message);
   setLoginEnabled(true);
 }
@@ -152,7 +160,10 @@ void LoginWindow::onDisconnected()
 {
   if (mainWindow_ == nullptr)
   {
-    setStatus("Disconnected from server.");
+    if (!connectionErrorShown_)
+    {
+      setStatus("Disconnected from server.");
+    }
     setLoginEnabled(true);
   }
 }

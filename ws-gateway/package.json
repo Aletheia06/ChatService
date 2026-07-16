@@ -6,7 +6,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check config.js && node --check upload.js && node --check server.js",
+    "check": "node --check config.js && node --check origin-policy.js && node --check upload.js && node --check server.js",
     "test": "node --test *.test.js"
   },
   "engines": {

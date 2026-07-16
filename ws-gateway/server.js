@@ -6,6 +6,7 @@ const { StringDecoder } = require('node:string_decoder');
 const { WebSocket, WebSocketServer } = require('ws');
 
 const config = require('./config');
+const { isOriginAllowed } = require('./origin-policy');
 const { ensureUploadDirectory, handleHttpRequest } = require('./upload');
 
 let nextConnectionId = 1;
@@ -78,12 +79,12 @@ function parseBrowserRequest(data, isBinary) {
   };
 }
 
-function attachBridge(ws, request) {
+function attachBridge(ws, request, runtimeConfig) {
   const connectionId = nextConnectionId++;
   const peer = request.socket.remoteAddress || 'unknown';
   const tcp = net.createConnection({
-    host: config.tcp.host,
-    port: config.tcp.port
+    host: runtimeConfig.tcp.host,
+    port: runtimeConfig.tcp.port
   });
   const decoder = new StringDecoder('utf8');
   const queuedLines = [];
@@ -95,13 +96,13 @@ function attachBridge(ws, request) {
   log(connectionId, 'browser connected', { peer });
 
   function writeToTcp(line) {
-    if (Buffer.byteLength(line, 'utf8') > config.tcp.maxLineBytes) {
+    if (Buffer.byteLength(line, 'utf8') > runtimeConfig.tcp.maxLineBytes) {
       sendGatewayError(ws, 'request line is too large');
       return;
     }
 
     if (!tcpReady) {
-      if (queuedLines.length >= config.gateway.maxQueuedMessages) {
+      if (queuedLines.length >= runtimeConfig.gateway.maxQueuedMessages) {
         sendGatewayError(ws, 'gateway TCP connection is not ready');
         return;
       }
@@ -138,7 +139,7 @@ function attachBridge(ws, request) {
       }
     }
 
-    if (Buffer.byteLength(tcpBuffer, 'utf8') > config.tcp.maxLineBytes) {
+    if (Buffer.byteLength(tcpBuffer, 'utf8') > runtimeConfig.tcp.maxLineBytes) {
       sendGatewayError(ws, 'response line from TCP server is too large');
       tcp.destroy();
       closeWebSocket(ws, 1011, 'TCP response line too large');
@@ -179,8 +180,8 @@ function attachBridge(ws, request) {
     tcpReady = true;
     tcp.setKeepAlive(true);
     log(connectionId, 'connected to TCP chat server', {
-      host: config.tcp.host,
-      port: config.tcp.port
+      host: runtimeConfig.tcp.host,
+      port: runtimeConfig.tcp.port
     });
     flushQueuedLines();
   });
@@ -211,68 +212,117 @@ function attachBridge(ws, request) {
   });
 }
 
-const wss = new WebSocketServer({
-  noServer: true,
-  maxPayload: config.websocket.maxPayloadBytes
-});
+function rejectUpgrade(socket, statusCode, statusText) {
+  socket.write(
+    `HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`
+  );
+  socket.destroy();
+}
 
-wss.on('connection', attachBridge);
+function createGateway(runtimeConfig = config) {
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: runtimeConfig.websocket.maxPayloadBytes
+  });
 
-const server = http.createServer((request, response) => {
-  handleHttpRequest(request, response, config).catch((error) => {
-    console.error(`[${timestamp()}] HTTP gateway error: ${error.message}`);
-    if (!response.headersSent) {
-      response.writeHead(500, {
-        'Content-Type': 'application/json; charset=utf-8'
-      });
+  wss.on('connection', (ws, request) => attachBridge(ws, request, runtimeConfig));
+
+  const server = http.createServer((request, response) => {
+    handleHttpRequest(request, response, runtimeConfig).catch((error) => {
+      console.error(`[${timestamp()}] HTTP gateway error: ${error.message}`);
+      if (!response.headersSent) {
+        response.writeHead(500, {
+          'Content-Type': 'application/json; charset=utf-8'
+        });
+      }
+      response.end(JSON.stringify({ error: 'internal gateway error' }));
+    });
+  });
+
+  server.on('upgrade', (request, socket, head) => {
+    let pathname;
+    try {
+      pathname = new URL(request.url, 'http://localhost').pathname;
+    } catch {
+      rejectUpgrade(socket, 400, 'Bad Request');
+      return;
     }
-    response.end(JSON.stringify({ error: 'internal gateway error' }));
-  });
-});
+    if (pathname !== '/' && pathname !== '/ws') {
+      rejectUpgrade(socket, 404, 'Not Found');
+      return;
+    }
 
-server.on('upgrade', (request, socket, head) => {
-  const pathname = new URL(request.url, 'http://localhost').pathname;
-  if (pathname !== '/' && pathname !== '/ws') {
-    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-    socket.destroy();
-    return;
+    const origin = request.headers.origin;
+    if (!isOriginAllowed(origin, runtimeConfig.websocket.allowedOrigins)) {
+      console.warn(`[${timestamp()}] rejected WebSocket upgrade ${JSON.stringify({
+        peer: request.socket.remoteAddress || 'unknown',
+        originPresent: typeof origin === 'string'
+      })}`);
+      rejectUpgrade(socket, 403, 'Forbidden');
+      return;
+    }
+
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, request);
+    });
+  });
+
+  server.on('error', (error) => {
+    console.error(`[${timestamp()}] Gateway server error: ${error.message}`);
+  });
+
+  wss.on('error', (error) => {
+    console.error(`[${timestamp()}] WebSocket gateway error: ${error.message}`);
+  });
+
+  async function start() {
+    await ensureUploadDirectory(runtimeConfig);
+    return new Promise((resolve, reject) => {
+      const onStartupError = (error) => reject(error);
+      server.once('error', onStartupError);
+      server.listen(runtimeConfig.websocket.port, runtimeConfig.websocket.host, () => {
+        server.removeListener('error', onStartupError);
+        const address = server.address();
+        console.log(
+          `[${timestamp()}] WebSocket/HTTP gateway listening on http://${runtimeConfig.websocket.host}:${address.port}`
+        );
+        console.log(
+          `[${timestamp()}] Forwarding browser sessions to tcp://${runtimeConfig.tcp.host}:${runtimeConfig.tcp.port}`
+        );
+        console.log(
+          `[${timestamp()}] Uploads stored in ${runtimeConfig.http.uploadDir} (limit ${runtimeConfig.http.maxUploadBytes} bytes)`
+        );
+        resolve(address);
+      });
+    });
   }
-  wss.handleUpgrade(request, socket, head, (ws) => {
-    wss.emit('connection', ws, request);
+
+  function close() {
+    for (const client of wss.clients) {
+      client.terminate();
+    }
+    return new Promise((resolve) => {
+      wss.close(() => server.close(resolve));
+    });
+  }
+
+  return { close, server, start, wss };
+}
+
+if (require.main === module) {
+  const gateway = createGateway(config);
+  process.on('SIGINT', () => {
+    console.log(`\n[${timestamp()}] Shutting down WebSocket gateway`);
+    gateway.close().then(() => process.exit(0));
   });
-});
 
-server.on('error', (error) => {
-  console.error(`[${timestamp()}] Gateway server error: ${error.message}`);
-});
-
-async function start() {
-  await ensureUploadDirectory(config);
-  server.listen(config.websocket.port, config.websocket.host, () => {
-  console.log(
-      `[${timestamp()}] WebSocket/HTTP gateway listening on http://${config.websocket.host}:${config.websocket.port}`
-  );
-  console.log(
-    `[${timestamp()}] Forwarding browser sessions to tcp://${config.tcp.host}:${config.tcp.port}`
-  );
-    console.log(
-      `[${timestamp()}] Uploads stored in ${config.http.uploadDir} (limit ${config.http.maxUploadBytes} bytes)`
-    );
+  gateway.start().catch((error) => {
+    console.error(`[${timestamp()}] Failed to start gateway: ${error.message}`);
+    process.exit(1);
   });
 }
 
-wss.on('error', (error) => {
-  console.error(`[${timestamp()}] WebSocket gateway error: ${error.message}`);
-});
-
-process.on('SIGINT', () => {
-  console.log(`\n[${timestamp()}] Shutting down WebSocket gateway`);
-  wss.close(() => {
-    server.close(() => process.exit(0));
-  });
-});
-
-start().catch((error) => {
-  console.error(`[${timestamp()}] Failed to start gateway: ${error.message}`);
-  process.exit(1);
-});
+module.exports = {
+  createGateway,
+  parseBrowserRequest
+};

@@ -5,8 +5,10 @@
 #include <QByteArray>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QList>
 #include <QObject>
-#include <QTcpSocket>
+#include <QSslError>
+#include <QSslSocket>
 #include <QString>
 #include <QStringList>
 
@@ -21,7 +23,9 @@ class ChatClient : public QObject
   bool isLoggedIn() const;
 
  public slots:
-  void connectToServer(const QString& host, quint16 port);
+  void connectToServer(const QString& host,
+                       quint16 port,
+                       const QString& caCertificatePath = QString());
   void disconnectFromServer();
   void registerUser(const QString& username,
                     const QString& displayName,
@@ -54,10 +58,11 @@ class ChatClient : public QObject
   void roomHistoryReceived(const QString& room, const QJsonArray& messages);
 
  private slots:
-  void onConnected();
+  void onEncrypted();
   void onDisconnected();
   void onReadyRead();
   void onSocketError(QAbstractSocket::SocketError error);
+  void onSslErrors(const QList<QSslError>& errors);
 
  private:
   void sendLine(const QByteArray& line);
@@ -66,12 +71,13 @@ class ChatClient : public QObject
   void handleUsers(const QString& users);
   void resetLoginState();
 
-  QTcpSocket* socket_;
+  QSslSocket* socket_;
   QByteArray buffer_;
   QString pendingLoginUsername_;
   bool registrationPending_;
   QString currentUsername_;
   bool loggedIn_;
+  bool tlsFailureReported_;
 };
 
 #endif  // CHAT_GUI_CLIENT_CHATCLIENT_H

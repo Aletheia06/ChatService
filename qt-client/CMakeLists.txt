@@ -35,3 +35,20 @@ target_link_libraries(chat_gui_client PRIVATE
 target_include_directories(chat_gui_client PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+
+add_executable(chat_gui_tls_probe
+  tests/TlsProbe.cpp
+  src/ChatClient.h
+  src/ChatClient.cpp
+  src/Protocol.h
+  src/Protocol.cpp
+)
+
+target_link_libraries(chat_gui_tls_probe PRIVATE
+  Qt6::Core
+  Qt6::Network
+)
+
+target_include_directories(chat_gui_tls_probe PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)

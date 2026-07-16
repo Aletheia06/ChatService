@@ -3,6 +3,25 @@
 Every TCP request and response is one JSON object followed by `\n`. The
 WebSocket gateway preserves the same message object without the newline.
 
+## Transport Security
+
+- The muduo listener remains plaintext on `127.0.0.1:8888` and is an internal
+  loopback hop only. Public native clients must connect to a TLS entry that
+  terminates TLS and forwards only to that loopback listener.
+- `tools/tls-proxy.js` is the local/test TLS entry. It requires a certificate
+  chain and key from `TLS_CERT_FILE` and `TLS_KEY_FILE`; its plaintext backend
+  is rejected unless it is a literal loopback address.
+- The Qt client uses `QSslSocket`, verifies the certificate chain and requested
+  host name, and never ignores TLS errors. A test CA can be supplied through
+  `CHATSERVICE_CA_CERT`; normal trusted certificates use the system trust store.
+- The CLI client remains a plaintext loopback-only development tool. It is not
+  a public native-client transport.
+- Browser WebSocket upgrades require an exact `Origin` listed in the
+  comma-separated `WS_ALLOWED_ORIGINS` environment variable. Missing origins,
+  wildcards, paths, and prefix/suffix lookalikes are rejected before upgrade.
+
+TLS and Origin checks do not change any JSON request or response fields.
+
 ## Authentication
 
 - `register` -> `register_result`: `username`, `display_name`, `password`
