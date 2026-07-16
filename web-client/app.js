@@ -286,9 +286,54 @@ function conversationTitle(type, id) {
   return 'Select a user or room';
 }
 
-function recentLabel(conversation) {
-  const prefix = conversation.unreadCount > 0 ? `(${conversation.unreadCount}) ` : '';
-  return `${prefix}${conversation.type === CONVERSATION.PRIVATE ? `Private: ${conversation.id}` : `# ${conversation.id}`}`;
+function recentPreview(message) {
+  if (!message) {
+    return 'No messages yet';
+  }
+  if (message.recalledAt) {
+    return 'Message recalled';
+  }
+  if (message.file) {
+    return `[File] ${message.file.originalFilename || 'Attachment'}`;
+  }
+  return message.content || 'New message';
+}
+
+function appendRecentContent(item, conversation) {
+  const lastMessage = conversation.messages[conversation.messages.length - 1];
+  const avatar = document.createElement('span');
+  avatar.className = `conversation-avatar ${conversation.type}`;
+  avatar.textContent = conversation.type === CONVERSATION.ROOM
+    ? '#'
+    : conversation.id.slice(0, 1).toUpperCase();
+
+  const textContainer = document.createElement('span');
+  textContainer.className = 'conversation-copy';
+  const title = document.createElement('strong');
+  title.className = 'conversation-name';
+  title.textContent = conversation.id;
+  const preview = document.createElement('span');
+  preview.className = 'conversation-preview';
+  preview.textContent = recentPreview(lastMessage);
+  textContainer.append(title, preview);
+
+  const meta = document.createElement('span');
+  meta.className = 'conversation-meta';
+  const time = document.createElement('span');
+  time.className = 'conversation-time';
+  time.textContent = lastMessage ? formatTime(lastMessage.createdAt).slice(-5) : '';
+  meta.appendChild(time);
+  if (conversation.unreadCount > 0) {
+    const unread = document.createElement('span');
+    unread.className = 'unread-badge';
+    unread.textContent = conversation.unreadCount > 99
+      ? '99+'
+      : String(conversation.unreadCount);
+    unread.setAttribute('aria-label', `${conversation.unreadCount} unread messages`);
+    meta.appendChild(unread);
+  }
+
+  item.append(avatar, textContainer, meta);
 }
 
 function userItemText(username) {
@@ -646,8 +691,8 @@ function renderRecent() {
   for (const conversation of conversations) {
     const item = document.createElement('button');
     item.type = 'button';
-    item.className = 'list-item';
-    item.textContent = recentLabel(conversation);
+    item.className = 'list-item conversation-item';
+    appendRecentContent(item, conversation);
     item.setAttribute('role', 'option');
     if (isActiveConversation(conversation.type, conversation.id)) {
       item.classList.add('active');
@@ -2484,6 +2529,20 @@ elements.cameraCallButton.addEventListener('click', () => {
   const enabled = state.call.webrtc.toggleCamera();
   elements.cameraCallButton.textContent = enabled ? 'Turn camera off' : 'Turn camera on';
 });
+
+for (const navigationButton of document.querySelectorAll('[data-sidebar-target]')) {
+  navigationButton.addEventListener('click', () => {
+    const targetId = navigationButton.dataset.sidebarTarget;
+    for (const section of document.querySelectorAll('.conversation-section')) {
+      section.hidden = section.id !== targetId;
+    }
+    for (const button of document.querySelectorAll('[data-sidebar-target]')) {
+      const active = button === navigationButton;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  });
+}
 
 window.addEventListener('beforeunload', () => {
   if (!hasCurrentCall() || !isSocketOpen()) {
