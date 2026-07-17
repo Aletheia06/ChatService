@@ -646,15 +646,17 @@ deployment shape is:
 
 ```text
 Browser -> HTTPS / WSS -> Nginx -> 127.0.0.1:9000 -> 127.0.0.1:8888
-Qt      -> validated TLS entry ------------------------> 127.0.0.1:8888
+Qt      -> optional validated TLS entry ---------------> 127.0.0.1:8888
 CLI     -> loopback-only plaintext test ---------------> 127.0.0.1:8888
 ```
 
 Deployment templates are stored under `deploy/`:
 
 - `deploy/chat-server.service` is a systemd token template.
-- `deploy/ecosystem.config.cjs` fails closed unless target paths, exact origins,
-  TLS certificate paths, and the shared secret are supplied outside Git.
+- `deploy/ecosystem.config.cjs` defaults to the web gateway only and fails
+  closed unless target paths, exact origins, and the shared secret are supplied
+  outside Git. Native Qt TLS is opt-in and then also requires certificate and
+  listener settings.
 - `deploy/chatservice.nginx.template` contains tokenized HTTPS, WebSocket,
   authenticated upload/grant, and signed-download routes.
 - `deploy/TARGET_STATUS.md` is the mandatory authorization gate.

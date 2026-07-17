@@ -49,7 +49,7 @@ test('nginx template exposes only the reviewed web gateway routes', () => {
   assert.doesNotMatch(nginx, /proxy_pass\s+https?:\/\/(?!127\.0\.0\.1)/);
 });
 
-test('PM2 template fails closed and describes gateway plus native TLS entry', () => {
+test('PM2 template defaults to the web gateway and makes native TLS explicit', () => {
   const script = path.join(deployDir, 'ecosystem.config.cjs');
   const missing = spawnSync(process.execPath, ['-e', `require(${JSON.stringify(script)})`], {
     encoding: 'utf8',
@@ -63,10 +63,6 @@ test('PM2 template fails closed and describes gateway plus native TLS entry', ()
     CHATSERVICE_STATE_DIR: '/srv/chatservice-state',
     CHATSERVICE_INTERNAL_SECRET: 'x'.repeat(32),
     WS_ALLOWED_ORIGINS: 'https://chat.example.test',
-    TLS_CERT_FILE: '/run/secrets/chat.crt',
-    TLS_KEY_FILE: '/run/secrets/chat.key',
-    TLS_LISTEN_HOST: '0.0.0.0',
-    TLS_LISTEN_PORT: '9443'
   };
   const loaded = spawnSync(process.execPath, ['-e', [
     `const config = require(${JSON.stringify(script)});`,
@@ -74,10 +70,35 @@ test('PM2 template fails closed and describes gateway plus native TLS entry', ()
   ].join('')], { encoding: 'utf8', env: environment });
   assert.equal(loaded.status, 0, loaded.stderr);
   const config = JSON.parse(loaded.stdout);
-  assert.deepEqual(config.apps.map((app) => app.name), [
+  assert.deepEqual(config.apps.map((app) => app.name), ['chatservice-ws-gateway']);
+  assert.equal(config.apps[0].env.CHAT_TCP_HOST, '127.0.0.1');
+
+  const nativeTlsEnvironment = {
+    ...environment,
+    ENABLE_NATIVE_TLS: 'true',
+    TLS_CERT_FILE: '/run/secrets/chat.crt',
+    TLS_KEY_FILE: '/run/secrets/chat.key',
+    TLS_LISTEN_HOST: '0.0.0.0',
+    TLS_LISTEN_PORT: '9443'
+  };
+  const nativeTls = spawnSync(process.execPath, ['-e', [
+    `const config = require(${JSON.stringify(script)});`,
+    'process.stdout.write(JSON.stringify(config));'
+  ].join('')], { encoding: 'utf8', env: nativeTlsEnvironment });
+  assert.equal(nativeTls.status, 0, nativeTls.stderr);
+  const nativeTlsConfig = JSON.parse(nativeTls.stdout);
+  assert.deepEqual(nativeTlsConfig.apps.map((app) => app.name), [
     'chatservice-ws-gateway',
     'chatservice-tls-entry'
   ]);
-  assert.equal(config.apps[0].env.CHAT_TCP_HOST, '127.0.0.1');
-  assert.equal(config.apps[1].env.CHAT_TCP_HOST, '127.0.0.1');
+  assert.equal(nativeTlsConfig.apps[1].env.CHAT_TCP_HOST, '127.0.0.1');
+
+  const incompleteNativeTls = spawnSync(process.execPath, ['-e',
+    `require(${JSON.stringify(script)})`
+  ], {
+    encoding: 'utf8',
+    env: { ...environment, ENABLE_NATIVE_TLS: 'true' }
+  });
+  assert.notEqual(incompleteNativeTls.status, 0);
+  assert.match(incompleteNativeTls.stderr, /TLS_CERT_FILE is required/);
 });

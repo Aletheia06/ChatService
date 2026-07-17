@@ -10,16 +10,18 @@
 
 - `chat-server.service` is a non-executable systemd template. Every `@TOKEN@`
   must be replaced from the newly confirmed target inventory.
-- `ecosystem.config.cjs` manages the loopback WebSocket/HTTP gateway and the
-  native TCP TLS entry. It fails closed when paths, origins, certificates, or
-  the shared internal secret are missing.
+- `ecosystem.config.cjs` manages the loopback WebSocket/HTTP gateway. The native
+  TCP TLS entry is disabled by default; set `ENABLE_NATIVE_TLS=true` only when a
+  public Qt endpoint is intentionally deployed. It fails closed when required
+  paths, origins, certificates, or the shared internal secret are missing.
 - `chatservice.nginx.template` serves the web client and proxies `/ws`, the
   authenticated upload endpoint, download-grant endpoint, and signed download
   endpoint to the loopback gateway.
 
 The Muduo server remains loopback-only plaintext. Browser traffic reaches it
-through the loopback gateway; Qt reaches it through the TLS entry. The native
-CLI remains a loopback test client and must not be exposed publicly.
+through the loopback gateway. When explicitly enabled, Qt reaches it through
+the TLS entry. The native CLI remains a loopback test client and must not be
+exposed publicly.
 
 ## Local template validation
 
