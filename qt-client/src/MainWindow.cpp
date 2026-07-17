@@ -132,6 +132,10 @@ MainWindow::MainWindow(ChatClient* client, QWidget* parent)
     messageScrollArea_(nullptr),
     messageContainer_(nullptr),
     messageLayout_(nullptr),
+    historySearchEdit_(nullptr),
+    historySearchButton_(nullptr),
+    historySearchMoreButton_(nullptr),
+    historySearchResults_(nullptr),
     messageEdit_(nullptr),
     sendButton_(nullptr),
     refreshUsersButton_(nullptr),
@@ -156,6 +160,57 @@ void MainWindow::refreshUsers()
 {
   setActionStatus("Refreshing online users...");
   client_->requestUsers();
+}
+
+void MainWindow::searchCurrentHistory()
+{
+  if (currentType_ == ConversationType::None ||
+      currentConversationId_.isEmpty())
+  {
+    setActionStatus("Select a conversation before searching.");
+    return;
+  }
+
+  const QString query = historySearchEdit_->text().trimmed();
+  if (query.isEmpty())
+  {
+    resetHistorySearch();
+    setActionStatus("Enter a search query.");
+    return;
+  }
+
+  historySearchQuery_ = query;
+  historySearchNextBeforeMessageId_ = 0;
+  historySearchHasMore_ = false;
+  historySearchLoadingMore_ = false;
+  historySearchResults_->clear();
+  historySearchResults_->hide();
+  historySearchMoreButton_->hide();
+  client_->requestHistorySearch(
+      currentType_ == ConversationType::Private ? "private" : "room",
+      currentConversationId_,
+      historySearchQuery_,
+      20);
+  setActionStatus("Searching conversation history...");
+}
+
+void MainWindow::loadMoreHistorySearch()
+{
+  if (historySearchLoadingMore_ || !historySearchHasMore_ ||
+      historySearchNextBeforeMessageId_ <= 0 ||
+      historySearchQuery_.isEmpty())
+  {
+    return;
+  }
+  historySearchLoadingMore_ = true;
+  historySearchMoreButton_->setEnabled(false);
+  client_->requestHistorySearch(
+      currentType_ == ConversationType::Private ? "private" : "room",
+      currentConversationId_,
+      historySearchQuery_,
+      20,
+      historySearchNextBeforeMessageId_);
+  setActionStatus("Loading more search results...");
 }
 
 void MainWindow::createRoom()
@@ -243,16 +298,24 @@ void MainWindow::sendCurrentMessage()
     message.receiver = currentConversationId_;
     message.content = text;
     message.createdAt = currentSeconds();
+    message.replyToMessageId = replyToMessageId_;
+    message.replySender = replySender_;
+    message.replyPreview = replyPreview_;
     message.kind = MessageBubble::Kind::Mine;
-    message.dedupeKey = nextLocalMessageKey();
-
-    client_->sendPrivateMessage(currentConversationId_, text);
+    message.clientMessageId =
+        client_->sendPrivateMessage(currentConversationId_,
+                                    text,
+                                    replyToMessageId_);
+    message.dedupeKey = "client:" + message.clientMessageId;
     addMessageToConversation(ConversationType::Private,
                              currentConversationId_,
                              message,
                              true,
                              false);
     messageEdit_->clear();
+    replyToMessageId_ = 0;
+    replySender_.clear();
+    replyPreview_.clear();
     messageEdit_->setFocus();
     setActionStatus("Message sent.");
     return;
@@ -271,16 +334,24 @@ void MainWindow::sendCurrentMessage()
     message.room = currentConversationId_;
     message.content = text;
     message.createdAt = currentSeconds();
+    message.replyToMessageId = replyToMessageId_;
+    message.replySender = replySender_;
+    message.replyPreview = replyPreview_;
     message.kind = MessageBubble::Kind::Mine;
-    message.dedupeKey = nextLocalMessageKey();
-
-    client_->sendRoomMessage(currentConversationId_, text);
+    message.clientMessageId =
+        client_->sendRoomMessage(currentConversationId_,
+                                 text,
+                                 replyToMessageId_);
+    message.dedupeKey = "client:" + message.clientMessageId;
     addMessageToConversation(ConversationType::Room,
                              currentConversationId_,
                              message,
                              true,
                              false);
     messageEdit_->clear();
+    replyToMessageId_ = 0;
+    replySender_.clear();
+    replyPreview_.clear();
     messageEdit_->setFocus();
     setActionStatus("Message sent.");
     return;
@@ -402,50 +473,92 @@ void MainWindow::handleConnectionError(const QString& message)
 void MainWindow::handlePrivateMessage(const QString& from,
                                       const QString& message,
                                       qint64 id,
-                                      qint64 createdAt)
+                                      qint64 createdAt,
+                                      const QJsonObject& metadata)
 {
-  addUserIfMissing(from);
+  const bool mine = from == client_->username();
+  const QString peer = mine ? Protocol::stringValue(metadata, "target") : from;
+  if (peer.isEmpty())
+  {
+    return;
+  }
+  addUserIfMissing(peer);
 
   ChatMessage chatMessage;
   chatMessage.id = id;
+  chatMessage.clientMessageId =
+      Protocol::stringValue(metadata, "client_message_id");
   chatMessage.sender = from;
-  chatMessage.receiver = client_->username();
+  chatMessage.receiver = mine ? peer : client_->username();
   chatMessage.content = message;
   chatMessage.createdAt = createdAt > 0 ? createdAt : currentSeconds();
-  chatMessage.kind = MessageBubble::Kind::Other;
-  if (id > 0)
+  chatMessage.replyToMessageId =
+      Protocol::int64Value(metadata, "reply_to_message_id");
+  chatMessage.replySender = Protocol::stringValue(metadata, "reply_sender");
+  chatMessage.replyPreview = Protocol::stringValue(metadata, "reply_preview");
+  chatMessage.replyRecalled = Protocol::boolValue(metadata, "reply_recalled");
+  chatMessage.recalledAt = Protocol::int64Value(metadata, "recalled_at");
+  chatMessage.deliveredDeviceCount = static_cast<int>(
+      Protocol::int64Value(metadata, "delivered_device_count"));
+  chatMessage.read = Protocol::boolValue(metadata, "read");
+  chatMessage.kind = mine ? MessageBubble::Kind::Mine
+                          : MessageBubble::Kind::Other;
+  if (!chatMessage.clientMessageId.isEmpty())
+  {
+    chatMessage.dedupeKey = "client:" + chatMessage.clientMessageId;
+  }
+  else if (id > 0)
   {
     chatMessage.dedupeKey = "db:" + QString::number(id);
   }
 
   addMessageToConversation(ConversationType::Private,
-                           from,
+                           peer,
                            chatMessage,
                            true,
-                           true);
+                           !mine);
+  if (!mine && currentConversationKey() ==
+      conversationKey(ConversationType::Private, peer))
+  {
+    client_->markMessageRead(id);
+  }
 }
 
 void MainWindow::handleRoomMessage(const QString& room,
                                    const QString& from,
                                    const QString& message,
                                    qint64 id,
-                                   qint64 createdAt)
+                                   qint64 createdAt,
+                                   const QJsonObject& metadata)
 {
-  if (from == client_->username())
-  {
-    return;
-  }
+  const bool mine = from == client_->username();
 
   addRoomIfMissing(room);
 
   ChatMessage chatMessage;
   chatMessage.id = id;
+  chatMessage.clientMessageId =
+      Protocol::stringValue(metadata, "client_message_id");
   chatMessage.sender = from;
   chatMessage.room = room;
   chatMessage.content = message;
   chatMessage.createdAt = createdAt > 0 ? createdAt : currentSeconds();
-  chatMessage.kind = MessageBubble::Kind::Other;
-  if (id > 0)
+  chatMessage.replyToMessageId =
+      Protocol::int64Value(metadata, "reply_to_message_id");
+  chatMessage.replySender = Protocol::stringValue(metadata, "reply_sender");
+  chatMessage.replyPreview = Protocol::stringValue(metadata, "reply_preview");
+  chatMessage.replyRecalled = Protocol::boolValue(metadata, "reply_recalled");
+  chatMessage.recalledAt = Protocol::int64Value(metadata, "recalled_at");
+  chatMessage.deliveredDeviceCount = static_cast<int>(
+      Protocol::int64Value(metadata, "delivered_device_count"));
+  chatMessage.read = Protocol::boolValue(metadata, "read");
+  chatMessage.kind = mine ? MessageBubble::Kind::Mine
+                          : MessageBubble::Kind::Other;
+  if (!chatMessage.clientMessageId.isEmpty())
+  {
+    chatMessage.dedupeKey = "client:" + chatMessage.clientMessageId;
+  }
+  else if (id > 0)
   {
     chatMessage.dedupeKey = "db:" + QString::number(id);
   }
@@ -454,7 +567,92 @@ void MainWindow::handleRoomMessage(const QString& room,
                            room,
                            chatMessage,
                            true,
-                           true);
+                           !mine);
+  if (!mine && currentConversationKey() ==
+      conversationKey(ConversationType::Room, room))
+  {
+    client_->markMessageRead(id);
+  }
+}
+
+void MainWindow::handleMessageReceipt(qint64 messageId,
+                                      int deliveredDeviceCount,
+                                      bool read)
+{
+  for (ConversationState& conversation : conversations_)
+  {
+    for (ChatMessage& message : conversation.messages)
+    {
+      if (message.id == messageId)
+      {
+        message.deliveredDeviceCount = deliveredDeviceCount;
+        message.read = read;
+      }
+    }
+  }
+  renderCurrentConversation();
+}
+
+void MainWindow::handleMessageRecalled(qint64 messageId, qint64 recalledAt)
+{
+  for (ConversationState& conversation : conversations_)
+  {
+    for (ChatMessage& message : conversation.messages)
+    {
+      if (message.id == messageId)
+      {
+        message.recalledAt = recalledAt;
+        message.content.clear();
+      }
+      if (message.replyToMessageId == messageId)
+      {
+        message.replyRecalled = true;
+        message.replyPreview.clear();
+      }
+    }
+  }
+  renderCurrentConversation();
+}
+
+void MainWindow::handleMessageAcknowledged(const QString& clientMessageId,
+                                           qint64 messageId,
+                                           qint64 createdAt,
+                                           int deliveredDeviceCount,
+                                           bool read)
+{
+  for (ConversationState& conversation : conversations_)
+  {
+    for (ChatMessage& message : conversation.messages)
+    {
+      if (message.clientMessageId == clientMessageId)
+      {
+        conversation.messageKeys.remove(message.dedupeKey);
+        message.id = messageId;
+        message.createdAt = createdAt;
+        message.deliveredDeviceCount = deliveredDeviceCount;
+        message.read = read;
+        message.dedupeKey = "db:" + QString::number(messageId);
+        conversation.messageKeys.insert(message.dedupeKey);
+      }
+    }
+  }
+  renderCurrentConversation();
+  setActionStatus("Message stored.");
+}
+
+void MainWindow::handleMessageRejected(const QString& clientMessageId)
+{
+  for (ConversationState& conversation : conversations_)
+  {
+    for (ChatMessage& message : conversation.messages)
+    {
+      if (message.clientMessageId == clientMessageId)
+      {
+        message.failed = true;
+      }
+    }
+  }
+  renderCurrentConversation();
 }
 
 void MainWindow::handlePrivateHistory(const QString& peer,
@@ -469,13 +667,85 @@ void MainWindow::handleRoomHistory(const QString& room,
   mergeRoomHistory(room, messages);
 }
 
+void MainWindow::handleHistorySearch(const QString& conversationType,
+                                     const QString& conversationId,
+                                     const QString& query,
+                                     const QJsonArray& messages,
+                                     bool hasMore,
+                                     qint64 nextBeforeMessageId)
+{
+  const QString expectedType =
+      currentType_ == ConversationType::Private ? "private" : "room";
+  if (currentType_ == ConversationType::None ||
+      conversationType != expectedType ||
+      conversationId != currentConversationId_ ||
+      query != historySearchQuery_)
+  {
+    appendErrorMessage("Invalid history search response");
+    return;
+  }
+
+  if (!historySearchLoadingMore_)
+  {
+    historySearchResults_->clear();
+  }
+  int matchCount = historySearchResults_->count();
+  for (const QJsonValue& value : messages)
+  {
+    if (!value.isObject())
+    {
+      continue;
+    }
+    const QJsonObject object = value.toObject();
+    const QString sender = Protocol::stringValue(object, "sender");
+    const QString content = Protocol::stringValue(object, "content");
+    const qint64 createdAt = Protocol::int64Value(object, "created_at");
+    const QString time = QDateTime::fromSecsSinceEpoch(createdAt)
+                             .toString("MM-dd HH:mm");
+    historySearchResults_->addItem(
+        QString("%1 · %2 · %3").arg(sender, time, content));
+    ++matchCount;
+  }
+  if (historySearchResults_->count() == 0)
+  {
+    QListWidgetItem* empty = new QListWidgetItem(
+        "No matching text messages.", historySearchResults_);
+    empty->setFlags(empty->flags() & ~Qt::ItemIsEnabled);
+  }
+
+  historySearchLoadingMore_ = false;
+  historySearchHasMore_ = hasMore;
+  historySearchNextBeforeMessageId_ = nextBeforeMessageId;
+  historySearchResults_->show();
+  historySearchMoreButton_->setEnabled(true);
+  historySearchMoreButton_->setVisible(hasMore && nextBeforeMessageId > 0);
+  setActionStatus(
+      QString("Found %1 matching text message(s).")
+          .arg(matchCount));
+}
+
 void MainWindow::handleDisconnected()
 {
   setConnectionStatus("Disconnected", "disconnected");
   setActionStatus("Disconnected from server.");
   messageEdit_->setEnabled(false);
   sendButton_->setEnabled(false);
+  historySearchEdit_->setEnabled(false);
+  historySearchButton_->setEnabled(false);
   appendSystemMessage("Disconnected from server.");
+}
+
+void MainWindow::handleSessionRestored()
+{
+  setConnectionStatus("Connected", "connected");
+  setActionStatus("Session restored; pending messages retried.");
+  const bool hasConversation = currentType_ != ConversationType::None &&
+      !currentConversationId_.isEmpty();
+  messageEdit_->setEnabled(hasConversation);
+  sendButton_->setEnabled(hasConversation);
+  historySearchEdit_->setEnabled(hasConversation);
+  historySearchButton_->setEnabled(hasConversation);
+  client_->requestUsers();
 }
 
 void MainWindow::buildUi()
@@ -543,6 +813,27 @@ void MainWindow::buildUi()
   messageScrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   messageScrollArea_->setWidget(messageContainer_);
 
+  historySearchEdit_ = new QLineEdit(this);
+  historySearchEdit_->setPlaceholderText("Search this conversation...");
+  historySearchEdit_->setMaxLength(200);
+  historySearchEdit_->setEnabled(false);
+  historySearchButton_ = new QPushButton("Search", this);
+  historySearchButton_->setProperty("variant", "secondary");
+  historySearchButton_->setEnabled(false);
+  historySearchMoreButton_ = new QPushButton("More", this);
+  historySearchMoreButton_->setProperty("variant", "secondary");
+  historySearchMoreButton_->hide();
+  historySearchResults_ = new QListWidget(this);
+  historySearchResults_->setMaximumHeight(132);
+  historySearchResults_->hide();
+
+  QHBoxLayout* searchLayout = new QHBoxLayout;
+  searchLayout->setContentsMargins(0, 0, 0, 0);
+  searchLayout->setSpacing(8);
+  searchLayout->addWidget(historySearchEdit_, 1);
+  searchLayout->addWidget(historySearchButton_);
+  searchLayout->addWidget(historySearchMoreButton_);
+
   messageEdit_ = new QLineEdit(this);
   messageEdit_->setPlaceholderText("Type a message...");
   messageEdit_->setEnabled(false);
@@ -562,6 +853,8 @@ void MainWindow::buildUi()
   centerLayout->setContentsMargins(20, 20, 20, 20);
   centerLayout->setSpacing(12);
   centerLayout->addWidget(chatTitleLabel_);
+  centerLayout->addLayout(searchLayout);
+  centerLayout->addWidget(historySearchResults_);
   centerLayout->addWidget(messageScrollArea_, 1);
   centerLayout->addLayout(inputLayout);
   centerLayout->addWidget(actionStatusLabel_);
@@ -590,6 +883,18 @@ void MainWindow::connectSignals()
   connect(leaveRoomButton_, &QPushButton::clicked, this, &MainWindow::leaveRoom);
   connect(sendButton_, &QPushButton::clicked, this, &MainWindow::sendCurrentMessage);
   connect(messageEdit_, &QLineEdit::returnPressed, this, &MainWindow::sendCurrentMessage);
+  connect(historySearchButton_,
+          &QPushButton::clicked,
+          this,
+          &MainWindow::searchCurrentHistory);
+  connect(historySearchEdit_,
+          &QLineEdit::returnPressed,
+          this,
+          &MainWindow::searchCurrentHistory);
+  connect(historySearchMoreButton_,
+          &QPushButton::clicked,
+          this,
+          &MainWindow::loadMoreHistorySearch);
   connect(usersList_, &QListWidget::itemSelectionChanged, this, &MainWindow::selectPrivateChat);
   connect(roomsList_, &QListWidget::itemSelectionChanged, this, &MainWindow::selectRoomChat);
   connect(recentConversationsList_, &QListWidget::itemSelectionChanged, this, &MainWindow::selectRecentConversation);
@@ -600,13 +905,40 @@ void MainWindow::connectSignals()
   connect(client_, &ChatClient::connectionError, this, &MainWindow::handleConnectionError);
   connect(client_, &ChatClient::privateMessageReceived, this, &MainWindow::handlePrivateMessage);
   connect(client_, &ChatClient::roomMessageReceived, this, &MainWindow::handleRoomMessage);
+  connect(client_,
+          &ChatClient::messageReceiptReceived,
+          this,
+          &MainWindow::handleMessageReceipt);
+  connect(client_,
+          &ChatClient::messageRecalled,
+          this,
+          &MainWindow::handleMessageRecalled);
+  connect(client_,
+          &ChatClient::messageAcknowledged,
+          this,
+          &MainWindow::handleMessageAcknowledged);
+  connect(client_,
+          &ChatClient::messageRejected,
+          this,
+          &MainWindow::handleMessageRejected);
   connect(client_, &ChatClient::privateHistoryReceived, this, &MainWindow::handlePrivateHistory);
   connect(client_, &ChatClient::roomHistoryReceived, this, &MainWindow::handleRoomHistory);
+  connect(client_,
+          &ChatClient::historySearchReceived,
+          this,
+          &MainWindow::handleHistorySearch);
   connect(client_, &ChatClient::disconnected, this, &MainWindow::handleDisconnected);
+  connect(client_,
+          &ChatClient::sessionRestored,
+          this,
+          &MainWindow::handleSessionRestored);
 }
 
 void MainWindow::selectConversation(ConversationType type, const QString& id)
 {
+  replyToMessageId_ = 0;
+  replySender_.clear();
+  replyPreview_.clear();
   if (type == ConversationType::None || id.isEmpty())
   {
     currentType_ = ConversationType::None;
@@ -614,6 +946,9 @@ void MainWindow::selectConversation(ConversationType type, const QString& id)
     chatTitleLabel_->setText("Select a user or room");
     messageEdit_->setEnabled(false);
     sendButton_->setEnabled(false);
+    historySearchEdit_->setEnabled(false);
+    historySearchButton_->setEnabled(false);
+    resetHistorySearch();
     clearRenderedMessages();
     setActionStatus("Select a conversation.");
     return;
@@ -623,6 +958,7 @@ void MainWindow::selectConversation(ConversationType type, const QString& id)
   conversation.unreadCount = 0;
   currentType_ = type;
   currentConversationId_ = id;
+  resetHistorySearch();
   updateConversationListItem(&conversation);
   updateConversationBadges(&conversation);
 
@@ -661,7 +997,16 @@ void MainWindow::selectConversation(ConversationType type, const QString& id)
   chatTitleLabel_->setText(conversationTitle(type, id));
   messageEdit_->setEnabled(true);
   sendButton_->setEnabled(true);
+  historySearchEdit_->setEnabled(true);
+  historySearchButton_->setEnabled(true);
   requestHistoryIfNeeded(&conversation);
+  for (const ChatMessage& message : conversation.messages)
+  {
+    if (message.id > 0 && message.kind == MessageBubble::Kind::Other)
+    {
+      client_->markMessageRead(message.id);
+    }
+  }
   renderCurrentConversation();
   setActionStatus(conversationTitle(type, id));
 }
@@ -756,6 +1101,28 @@ bool MainWindow::addMessageToConversation(ConversationType type,
     stored.dedupeKey = stored.id > 0 ? "db:" + QString::number(stored.id)
                                      : nextLocalMessageKey();
   }
+  if (!stored.clientMessageId.isEmpty())
+  {
+    for (ChatMessage& existing : conversation.messages)
+    {
+      if (existing.clientMessageId == stored.clientMessageId)
+      {
+        conversation.messageKeys.remove(existing.dedupeKey);
+        existing = stored;
+        if (existing.id > 0)
+        {
+          existing.dedupeKey = "db:" + QString::number(existing.id);
+        }
+        conversation.messageKeys.insert(existing.dedupeKey);
+        if (conversationKey(type, id) == currentConversationKey() &&
+            renderIfActive)
+        {
+          renderCurrentConversation();
+        }
+        return false;
+      }
+    }
+  }
   if (conversation.messageKeys.contains(stored.dedupeKey))
   {
     return false;
@@ -807,19 +1174,35 @@ void MainWindow::mergePrivateHistory(const QString& peer,
 
     ChatMessage message;
     message.id = Protocol::int64Value(object, "id");
+    message.clientMessageId =
+        Protocol::stringValue(object, "client_message_id");
     message.sender = Protocol::stringValue(object, "sender");
     message.receiver = Protocol::stringValue(object, "receiver");
     message.content = Protocol::stringValue(object, "content");
     message.createdAt = Protocol::int64Value(object, "created_at");
+    message.replyToMessageId =
+        Protocol::int64Value(object, "reply_to_message_id");
+    message.replySender = Protocol::stringValue(object, "reply_sender");
+    message.replyPreview = Protocol::stringValue(object, "reply_preview");
+    message.replyRecalled = Protocol::boolValue(object, "reply_recalled");
+    message.recalledAt = Protocol::int64Value(object, "recalled_at");
+    message.deliveredDeviceCount = static_cast<int>(
+        Protocol::int64Value(object, "delivered_device_count"));
+    message.read = Protocol::boolValue(object, "read");
     message.kind = message.sender == client_->username()
                        ? MessageBubble::Kind::Mine
                        : MessageBubble::Kind::Other;
-    if (message.id > 0)
+    if (!message.clientMessageId.isEmpty())
+    {
+      message.dedupeKey = "client:" + message.clientMessageId;
+    }
+    else if (message.id > 0)
     {
       message.dedupeKey = "db:" + QString::number(message.id);
     }
 
-    if (!message.sender.isEmpty() && !message.content.isEmpty() &&
+    if (!message.sender.isEmpty() &&
+        (!message.content.isEmpty() || message.recalledAt > 0) &&
         addMessageToConversation(ConversationType::Private,
                                  peer,
                                  message,
@@ -827,6 +1210,12 @@ void MainWindow::mergePrivateHistory(const QString& peer,
                                  false))
     {
       ++added;
+    }
+    if (message.kind == MessageBubble::Kind::Other && message.id > 0 &&
+        currentConversationKey() ==
+            conversationKey(ConversationType::Private, peer))
+    {
+      client_->markMessageRead(message.id);
     }
   }
 
@@ -852,6 +1241,8 @@ void MainWindow::mergeRoomHistory(const QString& room,
 
     ChatMessage message;
     message.id = Protocol::int64Value(object, "id");
+    message.clientMessageId =
+        Protocol::stringValue(object, "client_message_id");
     message.sender = Protocol::stringValue(object, "sender");
     message.room = Protocol::stringValue(object, "room");
     if (message.room.isEmpty())
@@ -860,15 +1251,29 @@ void MainWindow::mergeRoomHistory(const QString& room,
     }
     message.content = Protocol::stringValue(object, "content");
     message.createdAt = Protocol::int64Value(object, "created_at");
+    message.replyToMessageId =
+        Protocol::int64Value(object, "reply_to_message_id");
+    message.replySender = Protocol::stringValue(object, "reply_sender");
+    message.replyPreview = Protocol::stringValue(object, "reply_preview");
+    message.replyRecalled = Protocol::boolValue(object, "reply_recalled");
+    message.recalledAt = Protocol::int64Value(object, "recalled_at");
+    message.deliveredDeviceCount = static_cast<int>(
+        Protocol::int64Value(object, "delivered_device_count"));
+    message.read = Protocol::boolValue(object, "read");
     message.kind = message.sender == client_->username()
                        ? MessageBubble::Kind::Mine
                        : MessageBubble::Kind::Other;
-    if (message.id > 0)
+    if (!message.clientMessageId.isEmpty())
+    {
+      message.dedupeKey = "client:" + message.clientMessageId;
+    }
+    else if (message.id > 0)
     {
       message.dedupeKey = "db:" + QString::number(message.id);
     }
 
-    if (!message.sender.isEmpty() && !message.content.isEmpty() &&
+    if (!message.sender.isEmpty() &&
+        (!message.content.isEmpty() || message.recalledAt > 0) &&
         addMessageToConversation(ConversationType::Room,
                                  room,
                                  message,
@@ -876,6 +1281,11 @@ void MainWindow::mergeRoomHistory(const QString& room,
                                  false))
     {
       ++added;
+    }
+    if (message.kind == MessageBubble::Kind::Other && message.id > 0 &&
+        currentConversationKey() == conversationKey(ConversationType::Room, room))
+    {
+      client_->markMessageRead(message.id);
     }
   }
 
@@ -953,12 +1363,61 @@ void MainWindow::appendBubble(const ChatMessage& message)
 
   const QString room =
       currentType_ == ConversationType::Room ? message.room : QString();
+  QString display = message.recalledAt > 0
+      ? QStringLiteral("This message was recalled")
+      : message.content;
+  if (message.replyToMessageId > 0)
+  {
+    const QString quoted = message.replyRecalled
+        ? QStringLiteral("Original message was recalled")
+        : (message.replySender.isEmpty() ? QStringLiteral("Message")
+                                         : message.replySender) +
+              ": " + (message.replyPreview.isEmpty()
+                           ? QStringLiteral("[Unavailable]")
+                           : message.replyPreview);
+    display = QStringLiteral("↪ ") + quoted + "\n" + display;
+  }
+  if (message.kind == MessageBubble::Kind::Mine)
+  {
+    display += message.failed
+        ? QStringLiteral("\n[Failed]")
+        : message.id <= 0
+        ? QStringLiteral("\n[Sending]")
+        : message.read
+        ? QStringLiteral("\n[Read]")
+        : message.deliveredDeviceCount > 0
+            ? QString("\n[Delivered to %1 device(s)]")
+                  .arg(message.deliveredDeviceCount)
+            : QStringLiteral("\n[Stored]");
+  }
+  const bool allowReply = message.id > 0 && message.recalledAt <= 0;
+  const bool allowRecall = allowReply &&
+      message.kind == MessageBubble::Kind::Mine &&
+      currentSeconds() <= message.createdAt + 120;
   MessageBubble* bubble = new MessageBubble(sender,
-                                            message.content,
+                                            display,
                                             room,
                                             message.kind,
                                             message.createdAt,
+                                            allowReply,
+                                            allowRecall,
                                             row);
+  if (allowReply)
+  {
+    connect(bubble, &MessageBubble::replyRequested, this, [this, message]() {
+      replyToMessageId_ = message.id;
+      replySender_ = message.sender;
+      replyPreview_ = message.content;
+      setActionStatus("Replying to " + message.sender + ": " + message.content);
+      messageEdit_->setFocus();
+    });
+  }
+  if (allowRecall)
+  {
+    connect(bubble, &MessageBubble::recallRequested, this, [this, message]() {
+      client_->recallMessage(message.id);
+    });
+  }
 
   if (message.kind == MessageBubble::Kind::Mine)
   {
@@ -996,6 +1455,19 @@ void MainWindow::scrollChatToBottom()
       scrollBar->setValue(scrollBar->maximum());
     });
   });
+}
+
+void MainWindow::resetHistorySearch()
+{
+  historySearchQuery_.clear();
+  historySearchNextBeforeMessageId_ = 0;
+  historySearchHasMore_ = false;
+  historySearchLoadingMore_ = false;
+  historySearchEdit_->clear();
+  historySearchResults_->clear();
+  historySearchResults_->hide();
+  historySearchMoreButton_->setEnabled(true);
+  historySearchMoreButton_->hide();
 }
 
 void MainWindow::requestHistoryIfNeeded(ConversationState* conversation)

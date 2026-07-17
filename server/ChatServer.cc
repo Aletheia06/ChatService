@@ -2,6 +2,7 @@
 
 #include "common/Config.h"
 #include "common/Protocol.h"
+#include "server/security/PasswordHasher.h"
 
 #include "muduo/base/Logging.h"
 #include "muduo/base/Timestamp.h"
@@ -14,6 +15,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <stdio.h>
 #include <sstream>
 #include <vector>
@@ -29,6 +31,9 @@ namespace
 
 const int kDefaultHistoryLimit = 50;
 const int kMaxHistoryLimit = 500;
+const int kDefaultSearchLimit = 20;
+const int kMaxSearchLimit = 100;
+const std::size_t kMaxSearchQueryBytes = 200;
 
 ChatSessionPtr sessionFromConnection(
     const muduo::net::TcpConnectionPtr& connection)
@@ -55,6 +60,17 @@ std::string fieldOrEmpty(const JsonObject& object, const std::string& key)
   return it == object.end() ? std::string() : it->second;
 }
 
+int64_t parsePositiveInt64(const std::string& value)
+{
+  if (value.empty())
+  {
+    return 0;
+  }
+  char* end = NULL;
+  const int64_t parsed = strtoll(value.c_str(), &end, 10);
+  return end == value.c_str() || *end != '\0' || parsed <= 0 ? 0 : parsed;
+}
+
 bool isValidCallId(const std::string& callId)
 {
   if (callId.empty() || callId.size() > 128)
@@ -73,6 +89,82 @@ bool isValidCallId(const std::string& callId)
     }
   }
   return true;
+}
+
+bool isHexString(const std::string& value)
+{
+  if (value.empty())
+  {
+    return false;
+  }
+  for (std::size_t i = 0; i < value.size(); ++i)
+  {
+    if (isxdigit(static_cast<unsigned char>(value[i])) == 0)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool isAllowedFileMime(const std::string& mimeType)
+{
+  static const char* allowed[] = {
+      "image/jpeg",
+      "image/png",
+      "image/gif",
+      "image/webp",
+      "application/pdf",
+      "text/plain",
+      "application/zip",
+      "application/x-zip-compressed",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation"};
+  for (std::size_t i = 0; i < sizeof allowed / sizeof allowed[0]; ++i)
+  {
+    if (mimeType == allowed[i])
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isSafeStoredFilename(const std::string& filename)
+{
+  const std::size_t dot = filename.find('.');
+  if (dot == std::string::npos ||
+      dot == 0 ||
+      filename.find('.', dot + 1) != std::string::npos ||
+      !isValidCallId(filename.substr(0, dot)))
+  {
+    return false;
+  }
+  const std::string extension = filename.substr(dot + 1);
+  if (extension.empty() || extension.size() > 8)
+  {
+    return false;
+  }
+  for (std::size_t i = 0; i < extension.size(); ++i)
+  {
+    if (isalnum(static_cast<unsigned char>(extension[i])) == 0)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool isSafeFileUrl(const std::string& url)
+{
+  if (url.find("..") != std::string::npos ||
+      url.find('\\') != std::string::npos ||
+      url.find_first_of("\r\n\t ") != std::string::npos)
+  {
+    return false;
+  }
+  return url.find("/uploads/") == 0 || url.find("https://") == 0;
 }
 
 JsonObject makeCallError(const std::string& username,
@@ -148,6 +240,28 @@ int64_t currentTimeSeconds()
   return muduo::Timestamp::now().microSecondsSinceEpoch() / 1000000;
 }
 
+std::string environmentValue(const char* name)
+{
+  const char* value = std::getenv(name);
+  return value == NULL ? std::string() : std::string(value);
+}
+
+bool matchesInternalSecret(const std::string& expected,
+                           const std::string& provided)
+{
+  return expected.size() >= 32 &&
+      PasswordHasher::constantTimeEquals(expected, provided);
+}
+
+JsonObject makeMessageError(const std::string& message,
+                            const std::string& clientMessageId)
+{
+  JsonObject response = makeErrorResponse(message);
+  response["action"] = "message_rejected";
+  response["client_message_id"] = clientMessageId;
+  return response;
+}
+
 int parseHistoryLimit(const std::string& value)
 {
   if (value.empty())
@@ -164,6 +278,26 @@ int parseHistoryLimit(const std::string& value)
   if (parsed > kMaxHistoryLimit)
   {
     return kMaxHistoryLimit;
+  }
+  return static_cast<int>(parsed);
+}
+
+int parseSearchLimit(const std::string& value)
+{
+  if (value.empty())
+  {
+    return kDefaultSearchLimit;
+  }
+
+  char* end = NULL;
+  const long parsed = strtol(value.c_str(), &end, 10);
+  if (end == value.c_str() || *end != '\0' || parsed <= 0)
+  {
+    return kDefaultSearchLimit;
+  }
+  if (parsed > kMaxSearchLimit)
+  {
+    return kMaxSearchLimit;
   }
   return static_cast<int>(parsed);
 }
@@ -211,6 +345,72 @@ void appendJsonIntField(std::ostringstream* stream,
   *stream << "\"" << escapeJsonString(key) << "\":" << value;
 }
 
+void appendJsonBoolField(std::ostringstream* stream,
+                         const std::string& key,
+                         bool value,
+                         bool* first)
+{
+  if (!*first)
+  {
+    *stream << ",";
+  }
+  *first = false;
+  *stream << "\"" << escapeJsonString(key) << "\":"
+          << (value ? "true" : "false");
+}
+
+void appendFileFields(std::ostringstream* stream,
+                      const FileRecord& file,
+                      bool* first)
+{
+  appendJsonStringField(stream, "file_id", file.fileId, first);
+  appendJsonStringField(stream,
+                        "original_filename",
+                        file.originalFilename,
+                        first);
+  appendJsonStringField(stream, "mime_type", file.mimeType, first);
+  appendJsonIntField(stream, "size", file.size, first);
+  appendJsonStringField(stream, "url", file.url, first);
+  appendJsonStringField(stream, "checksum", file.checksum, first);
+}
+
+void appendMessageLifecycleFields(std::ostringstream* stream,
+                                  const Message& message,
+                                  bool* first)
+{
+  appendJsonStringField(stream,
+                        "client_message_id",
+                        message.clientMessageId,
+                        first);
+  appendJsonIntField(stream,
+                     "reply_to_message_id",
+                     message.replyToMessageId,
+                     first);
+  appendJsonStringField(stream, "reply_sender", message.replySender, first);
+  appendJsonStringField(stream, "reply_preview", message.replyPreview, first);
+  appendJsonBoolField(stream, "reply_recalled", message.replyRecalled, first);
+  appendJsonIntField(stream, "recalled_at", message.recalledAt, first);
+  appendJsonIntField(stream,
+                     "delivered_device_count",
+                     message.deliveredDeviceCount,
+                     first);
+  appendJsonBoolField(stream, "read", message.read, first);
+}
+
+void addMessageLifecycleFields(JsonObject* object, const Message& message)
+{
+  (*object)["client_message_id"] = message.clientMessageId;
+  (*object)["reply_to_message_id"] =
+      int64ToString(message.replyToMessageId);
+  (*object)["reply_sender"] = message.replySender;
+  (*object)["reply_preview"] = message.replyPreview;
+  (*object)["reply_recalled"] = message.replyRecalled ? "true" : "false";
+  (*object)["recalled_at"] = int64ToString(message.recalledAt);
+  (*object)["delivered_device_count"] =
+      int64ToString(message.deliveredDeviceCount);
+  (*object)["read"] = message.read ? "true" : "false";
+}
+
 void appendPrivateMessageJson(std::ostringstream* stream,
                               const Message& message)
 {
@@ -221,6 +421,12 @@ void appendPrivateMessageJson(std::ostringstream* stream,
   appendJsonStringField(stream, "receiver", message.receiver, &first);
   appendJsonStringField(stream, "content", message.content, &first);
   appendJsonIntField(stream, "created_at", message.createdAt, &first);
+  appendJsonStringField(stream, "message_type", message.messageType, &first);
+  appendMessageLifecycleFields(stream, message, &first);
+  if (!message.fileId.empty())
+  {
+    appendFileFields(stream, message.file, &first);
+  }
   *stream << "}";
 }
 
@@ -234,6 +440,8 @@ void appendRoomMessageJson(std::ostringstream* stream,
   appendJsonStringField(stream, "room", message.roomId, &first);
   appendJsonStringField(stream, "content", message.content, &first);
   appendJsonIntField(stream, "created_at", message.createdAt, &first);
+  appendJsonStringField(stream, "message_type", message.messageType, &first);
+  appendMessageLifecycleFields(stream, message, &first);
   *stream << "}";
 }
 
@@ -280,6 +488,234 @@ std::string buildRoomHistoryResponse(const std::string& room,
   return stream.str();
 }
 
+std::string buildHistorySearchResponse(
+    const std::string& conversationType,
+    const std::string& conversationId,
+    const std::string& query,
+    const std::vector<Message>& messages,
+    bool hasMore)
+{
+  std::ostringstream stream;
+  stream << "{";
+  bool first = true;
+  appendJsonStringField(&stream, "type", "search_history_result", &first);
+  appendJsonStringField(&stream,
+                        "conversation_type",
+                        conversationType,
+                        &first);
+  appendJsonStringField(&stream,
+                        "conversation_id",
+                        conversationId,
+                        &first);
+  appendJsonStringField(&stream, "query", query, &first);
+  appendJsonBoolField(&stream, "has_more", hasMore, &first);
+  appendJsonIntField(&stream,
+                     "next_before_message_id",
+                     messages.empty() ? 0 : messages.back().id,
+                     &first);
+  stream << ",\"messages\":[";
+  for (std::size_t i = 0; i < messages.size(); ++i)
+  {
+    if (i != 0)
+    {
+      stream << ",";
+    }
+    if (conversationType == "private")
+    {
+      appendPrivateMessageJson(&stream, messages[i]);
+    }
+    else
+    {
+      appendRoomMessageJson(&stream, messages[i]);
+    }
+  }
+  stream << "]}\n";
+  return stream.str();
+}
+
+std::string buildFriendsResponse(
+    const std::vector<UserSummary>& friends,
+    const UserManager& userManager)
+{
+  std::ostringstream stream;
+  stream << "{\"type\":\"friends\",\"friends\":[";
+  for (std::size_t i = 0; i < friends.size(); ++i)
+  {
+    if (i != 0)
+    {
+      stream << ",";
+    }
+    stream << "{";
+    bool first = true;
+    appendJsonIntField(&stream, "user_id", friends[i].id, &first);
+    appendJsonStringField(&stream, "username", friends[i].username, &first);
+    appendJsonStringField(&stream,
+                          "display_name",
+                          friends[i].displayName,
+                          &first);
+    appendJsonStringField(&stream, "avatar_url", friends[i].avatarUrl, &first);
+    appendJsonBoolField(&stream,
+                        "online",
+                        userManager.isOnline(friends[i].username),
+                        &first);
+    stream << "}";
+  }
+  stream << "]}\n";
+  return stream.str();
+}
+
+std::string buildUserSearchResponse(
+    const std::vector<UserSummary>& users,
+    const FriendService& friendService,
+    const UserManager& userManager,
+    const std::string& requester)
+{
+  std::ostringstream stream;
+  stream << "{\"type\":\"search_user_result\",\"users\":[";
+  for (std::size_t i = 0; i < users.size(); ++i)
+  {
+    if (i != 0)
+    {
+      stream << ",";
+    }
+    stream << "{";
+    bool first = true;
+    appendJsonIntField(&stream, "user_id", users[i].id, &first);
+    appendJsonStringField(&stream, "username", users[i].username, &first);
+    appendJsonStringField(&stream,
+                          "display_name",
+                          users[i].displayName,
+                          &first);
+    appendJsonStringField(&stream, "avatar_url", users[i].avatarUrl, &first);
+    const bool isFriend =
+        friendService.areFriends(requester, users[i].username);
+    appendJsonBoolField(&stream,
+                        "online",
+                        isFriend && userManager.isOnline(users[i].username),
+                        &first);
+    appendJsonBoolField(&stream,
+                        "is_friend",
+                        isFriend,
+                        &first);
+    stream << "}";
+  }
+  stream << "]}\n";
+  return stream.str();
+}
+
+std::string buildBlockedUsersResponse(
+    const std::vector<UserSummary>& blockedUsers)
+{
+  std::ostringstream stream;
+  stream << "{\"type\":\"blocked_users\",\"users\":[";
+  for (std::size_t i = 0; i < blockedUsers.size(); ++i)
+  {
+    if (i != 0)
+    {
+      stream << ",";
+    }
+    stream << "{";
+    bool first = true;
+    appendJsonIntField(&stream, "user_id", blockedUsers[i].id, &first);
+    appendJsonStringField(&stream,
+                          "username",
+                          blockedUsers[i].username,
+                          &first);
+    appendJsonStringField(&stream,
+                          "display_name",
+                          blockedUsers[i].displayName,
+                          &first);
+    appendJsonStringField(&stream,
+                          "avatar_url",
+                          blockedUsers[i].avatarUrl,
+                          &first);
+    stream << "}";
+  }
+  stream << "]}\n";
+  return stream.str();
+}
+
+std::string buildFriendRequestsResponse(
+    const std::vector<FriendRequest>& requests)
+{
+  std::ostringstream stream;
+  stream << "{\"type\":\"friend_requests\",\"requests\":[";
+  for (std::size_t i = 0; i < requests.size(); ++i)
+  {
+    if (i != 0)
+    {
+      stream << ",";
+    }
+    stream << "{";
+    bool first = true;
+    appendJsonIntField(&stream, "request_id", requests[i].id, &first);
+    appendJsonStringField(&stream,
+                          "from_username",
+                          requests[i].fromUsername,
+                          &first);
+    appendJsonStringField(&stream,
+                          "from_display_name",
+                          requests[i].fromDisplayName,
+                          &first);
+    appendJsonIntField(&stream, "created_at", requests[i].createdAt, &first);
+    stream << "}";
+  }
+  stream << "]}\n";
+  return stream.str();
+}
+
+std::string buildSessionsResponse(const std::vector<SessionInfo>& sessions)
+{
+  std::ostringstream stream;
+  stream << "{\"type\":\"sessions\",\"sessions\":[";
+  for (std::size_t i = 0; i < sessions.size(); ++i)
+  {
+    if (i != 0)
+    {
+      stream << ",";
+    }
+    stream << "{";
+    bool first = true;
+    appendJsonStringField(&stream,
+                          "session_id",
+                          sessions[i].sessionId,
+                          &first);
+    appendJsonIntField(&stream, "created_at", sessions[i].createdAt, &first);
+    appendJsonIntField(&stream,
+                       "last_seen_at",
+                       sessions[i].lastSeenAt,
+                       &first);
+    appendJsonIntField(&stream, "expires_at", sessions[i].expiresAt, &first);
+    appendJsonBoolField(&stream, "current", sessions[i].current, &first);
+    stream << "}";
+  }
+  stream << "]}\n";
+  return stream.str();
+}
+
+std::string buildFileMessageEvent(const std::string& from,
+                                  const std::string& target,
+                                  const Message& message)
+{
+  std::ostringstream stream;
+  stream << "{";
+  bool first = true;
+  appendJsonStringField(&stream,
+                        "type",
+                        message.file.mimeType.find("image/") == 0
+                            ? "image_message"
+                            : "file_message",
+                        &first);
+  appendJsonStringField(&stream, "from", from, &first);
+  appendJsonStringField(&stream, "target", target, &first);
+  appendJsonIntField(&stream, "id", message.id, &first);
+  appendJsonIntField(&stream, "created_at", message.createdAt, &first);
+  appendMessageLifecycleFields(&stream, message, &first);
+  appendFileFields(&stream, message.file, &first);
+  stream << "}\n";
+  return stream.str();
+}
+
 }  // namespace
 
 ChatServer::ChatServer(muduo::net::EventLoop* loop,
@@ -287,9 +723,11 @@ ChatServer::ChatServer(muduo::net::EventLoop* loop,
   : loop_(loop),
     server_(loop, listenAddr, kServerName),
     userManager_(),
-    roomManager_(),
     callManager_(),
     storage_(),
+    authService_(&storage_),
+    friendService_(&storage_),
+    internalSecret_(environmentValue("CHATSERVICE_INTERNAL_SECRET")),
     metrics_()
 {
   server_.setThreadNum(kWorkerThreadCount);
@@ -311,28 +749,158 @@ void ChatServer::start()
   server_.start();
 }
 
-void ChatServer::login(const ChatSessionPtr& session,
-                       const std::string& username)
+void ChatServer::registerUser(const ChatSessionPtr& session,
+                              const std::string& username,
+                              const std::string& displayName,
+                              const std::string& password)
 {
+  if (!session->username().empty())
+  {
+    session->sendJson(makeErrorResponse("logout before registering"));
+    return;
+  }
+
+  User user;
+  std::string error;
+  JsonObject response;
+  response["type"] = "register_result";
+  if (!authService_.registerUser(username,
+                                 displayName,
+                                 password,
+                                 &user,
+                                 &error))
+  {
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+
+  response["success"] = "true";
+  response["message"] = "registration succeeded";
+  response["username"] = user.username;
+  response["display_name"] = user.displayName;
+  session->sendJson(response);
+}
+
+void ChatServer::login(const ChatSessionPtr& session,
+                       const std::string& username,
+                       const std::string& password)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
   if (!session->username().empty())
   {
     session->sendJson(makeErrorResponse("session is already logged in"));
     return;
   }
 
+  User user;
   std::string error;
-  if (!userManager_.login(username, session->connection(), &error))
+  if (!authService_.verifyCredentials(username, password, &user, &error))
+  {
+    JsonObject response;
+    response["type"] = "login_result";
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+
+  bool becameOnline = false;
+  if (!userManager_.login(user.username,
+                          session->connection(),
+                          &becameOnline,
+                          &error))
+  {
+    JsonObject response;
+    response["type"] = "login_result";
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+
+  AuthResult result;
+  if (!authService_.createSession(user, &result, &error))
+  {
+    bool becameOffline = false;
+    userManager_.logout(user.username,
+                        session->connection(),
+                        &becameOffline);
+    JsonObject response;
+    response["type"] = "login_result";
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+  session->setAuthenticated(user.username, result.token);
+  if (becameOnline)
+  {
+    notifyFriendPresence(user.username, true);
+  }
+
+  JsonObject response;
+  response["type"] = "login_result";
+  response["success"] = "true";
+  response["message"] = "login succeeded";
+  response["username"] = result.user.username;
+  response["display_name"] = result.user.displayName;
+  response["token"] = result.token;
+  response["expires_at"] = int64ToString(result.expiresAt);
+  response["duplicate_policy"] = "allow_multiple_devices";
+  session->sendJson(response);
+}
+
+void ChatServer::authenticate(const ChatSessionPtr& session,
+                              const std::string& token,
+                              bool validationOnly)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
+  if (!validationOnly && !session->username().empty())
+  {
+    session->sendJson(makeErrorResponse("session is already logged in"));
+    return;
+  }
+
+  User user;
+  std::string error;
+  if (!authService_.authenticate(token, &user, &error))
   {
     session->sendJson(makeErrorResponse(error));
     return;
   }
 
-  session->setUsername(username);
-  session->sendJson(makeOkResponse("logged in as " + username));
+  if (validationOnly)
+  {
+    JsonObject response;
+    response["type"] = "session_valid";
+    response["username"] = user.username;
+    response["user_id"] = int64ToString(user.id);
+    session->sendJson(response);
+    return;
+  }
+
+  if (!bindAuthenticatedSession(session, user, token, &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject response;
+  response["type"] = "login_result";
+  response["success"] = "true";
+  response["message"] = "session restored";
+  response["username"] = user.username;
+  response["display_name"] = user.displayName;
+  response["token"] = token;
+  response["duplicate_policy"] = "allow_multiple_devices";
+  session->sendJson(response);
 }
 
 void ChatServer::logout(const ChatSessionPtr& session, bool notifyClient)
 {
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
   const std::string username = session->username();
   if (username.empty())
   {
@@ -343,54 +911,502 @@ void ChatServer::logout(const ChatSessionPtr& session, bool notifyClient)
     return;
   }
 
-  CallDisconnectEvent callEvent;
-  if (callManager_.removeUser(username, &callEvent))
+  const std::string token = session->sessionToken();
+  if (notifyClient && !authService_.logout(token))
   {
-    std::string type = "call_hangup";
-    if (callEvent.disconnectedState == kCallCalling)
-    {
-      type = "call_cancel";
-    }
-    else if (callEvent.disconnectedState == kCallRinging)
-    {
-      type = "call_reject";
-    }
-
-    const muduo::net::TcpConnectionPtr peerConnection =
-        userManager_.find(callEvent.peer);
-    if (peerConnection)
-    {
-      peerConnection->send(makeJsonLine(
-          makeCallEvent(type,
-                        username,
-                        callEvent.peer,
-                        callEvent.callId,
-                        "peer_disconnected")));
-    }
+    session->sendJson(makeErrorResponse(
+        "failed to revoke session; logout was not completed"));
+    return;
   }
 
-  roomManager_.leaveAll(username);
-  userManager_.logout(username, session->connection());
-  session->clearUsername();
+  clearAuthenticatedSessionLocked(session);
 
   if (notifyClient)
   {
-    session->sendJson(makeOkResponse("logged out"));
+    JsonObject response;
+    response["type"] = "logout_result";
+    response["success"] = "true";
+    session->sendJson(response);
   }
+}
+
+void ChatServer::sendSessions(const ChatSessionPtr& session)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
+  const std::string username = session->username();
+  if (username.empty())
+  {
+    session->sendJson(makeErrorResponse("login required"));
+    return;
+  }
+
+  std::string error;
+  const std::vector<SessionInfo> sessions = authService_.listSessions(
+      username, session->sessionToken(), &error);
+  if (!error.empty() && sessions.empty())
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+  session->connection()->send(buildSessionsResponse(sessions));
+}
+
+void ChatServer::revokeSession(const ChatSessionPtr& session,
+                               const std::string& sessionId)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
+  const std::string username = session->username();
+  JsonObject response;
+  response["type"] = "revoke_session_result";
+  if (username.empty())
+  {
+    response["success"] = "false";
+    response["message"] = "login required";
+    session->sendJson(response);
+    return;
+  }
+
+  std::string error;
+  if (!authService_.revokeSession(username, sessionId, &error))
+  {
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+
+  response["success"] = "true";
+  response["session_id"] = sessionId;
+  session->sendJson(response);
+  disconnectSessionIdLocked(username, sessionId, "revoked");
+}
+
+void ChatServer::revokeOtherSessions(const ChatSessionPtr& session)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
+  const std::string username = session->username();
+  JsonObject response;
+  response["type"] = "revoke_other_sessions_result";
+  if (username.empty())
+  {
+    response["success"] = "false";
+    response["message"] = "login required";
+    session->sendJson(response);
+    return;
+  }
+
+  const std::string token = session->sessionToken();
+  std::string error;
+  if (!authService_.revokeOtherSessions(username, token, &error))
+  {
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+
+  response["success"] = "true";
+  session->sendJson(response);
+  disconnectOtherSessionsLocked(username,
+                                PasswordHasher::tokenDigest(token),
+                                "revoked_other_sessions");
+}
+
+void ChatServer::changePassword(const ChatSessionPtr& session,
+                                const std::string& oldPassword,
+                                const std::string& newPassword)
+{
+  std::lock_guard<std::mutex> authLock(authStateMutex_);
+  const std::string username = session->username();
+  JsonObject response;
+  response["type"] = "change_password_result";
+  if (username.empty())
+  {
+    response["success"] = "false";
+    response["message"] = "login required";
+    session->sendJson(response);
+    return;
+  }
+
+  const std::string token = session->sessionToken();
+  std::string error;
+  if (!authService_.changePassword(username,
+                                   token,
+                                   oldPassword,
+                                   newPassword,
+                                   &error))
+  {
+    response["success"] = "false";
+    response["message"] = error;
+    session->sendJson(response);
+    return;
+  }
+
+  response["success"] = "true";
+  response["message"] = "password changed";
+  session->sendJson(response);
+  disconnectOtherSessionsLocked(username,
+                                PasswordHasher::tokenDigest(token),
+                                "password_changed");
 }
 
 void ChatServer::sendOnlineUsers(const ChatSessionPtr& session)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+  const std::vector<UserSummary> friends = friendService_.friends(user.id);
+  std::vector<std::string> onlineFriends;
+  for (std::size_t i = 0; i < friends.size(); ++i)
+  {
+    if (userManager_.isOnline(friends[i].username))
+    {
+      onlineFriends.push_back(friends[i].username);
+    }
+  }
+
   JsonObject response;
   response["type"] = "users";
-  response["users"] = joinList(userManager_.onlineUsers());
+  response["users"] = joinList(onlineFriends);
   session->sendJson(response);
+}
+
+void ChatServer::sendFriends(const ChatSessionPtr& session)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+  session->connection()->send(
+      buildFriendsResponse(friendService_.friends(user.id), userManager_));
+}
+
+void ChatServer::searchUsers(const ChatSessionPtr& session,
+                             const std::string& query)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  if (query.size() > 64)
+  {
+    session->sendJson(makeErrorResponse("search query is too long"));
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+  session->connection()->send(
+      buildUserSearchResponse(friendService_.searchUsers(user.id, query),
+                              friendService_,
+                              userManager_,
+                              username));
+}
+
+void ChatServer::sendFriendRequests(const ChatSessionPtr& session)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+  session->connection()->send(buildFriendRequestsResponse(
+      friendService_.incomingRequests(user.id)));
+}
+
+void ChatServer::sendFriendRequest(const ChatSessionPtr& session,
+                                   const std::string& target)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+
+  FriendRequest request;
+  std::string error;
+  if (!friendService_.sendRequest(user.id, target, &request, &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+  JsonObject response;
+  response["type"] = "friend_request_result";
+  response["success"] = "true";
+  response["action"] = "sent";
+  response["target"] = request.toUsername;
+  response["request_id"] = int64ToString(request.id);
+  session->sendJson(response);
+
+  JsonObject event;
+  event["type"] = "friend_request_received";
+  event["request_id"] = int64ToString(request.id);
+  event["from_username"] = request.fromUsername;
+  event["from_display_name"] = request.fromDisplayName;
+  event["created_at"] = int64ToString(request.createdAt);
+  sendToUser(request.toUsername, event);
+}
+
+void ChatServer::respondToFriendRequest(const ChatSessionPtr& session,
+                                        const std::string& requestIdText,
+                                        bool accept)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  const int64_t requestId = parsePositiveInt64(requestIdText);
+  if (requestId == 0)
+  {
+    session->sendJson(makeErrorResponse("invalid friend request id"));
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+
+  std::string peer;
+  std::string error;
+  if (!friendService_.respondToRequest(user.id,
+                                       requestId,
+                                       accept,
+                                       &peer,
+                                       &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject response;
+  response["type"] = "friend_request_result";
+  response["success"] = "true";
+  response["action"] = accept ? "accepted" : "rejected";
+  response["peer"] = peer;
+  response["request_id"] = requestIdText;
+  session->sendJson(response);
+
+  JsonObject event = response;
+  event["peer"] = username;
+  sendToUser(peer, event);
+  if (accept)
+  {
+    sendFriends(session);
+    const std::vector<muduo::net::TcpConnectionPtr> peerConnections =
+        userManager_.findAll(peer);
+    for (std::size_t i = 0; i < peerConnections.size(); ++i)
+    {
+      const ChatSessionPtr peerSession = findSession(peerConnections[i]);
+      if (peerSession)
+      {
+        sendFriends(peerSession);
+      }
+    }
+  }
+}
+
+void ChatServer::removeFriend(const ChatSessionPtr& session,
+                              const std::string& target)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+  User targetUser;
+  if (!storage_.findUserByUsername(target, &targetUser))
+  {
+    session->sendJson(makeErrorResponse("friend not found"));
+    return;
+  }
+  std::string error;
+  if (!friendService_.removeFriend(user.id, targetUser.username, &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+  JsonObject response;
+  response["type"] = "friend_request_result";
+  response["success"] = "true";
+  response["action"] = "removed";
+  response["peer"] = targetUser.username;
+  session->sendJson(response);
+  sendFriends(session);
+  JsonObject event = response;
+  event["peer"] = username;
+  sendToUser(targetUser.username, event);
+}
+
+void ChatServer::sendBlockedUsers(const ChatSessionPtr& session)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+  session->connection()->send(
+      buildBlockedUsersResponse(friendService_.blockedUsers(user.id)));
+}
+
+void ChatServer::blockUser(const ChatSessionPtr& session,
+                           const std::string& target)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+
+  UserSummary blockedUser;
+  std::string error;
+  if (!friendService_.blockUser(user.id,
+                                target,
+                                &blockedUser,
+                                &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject response;
+  response["type"] = "block_result";
+  response["success"] = "true";
+  response["action"] = "blocked";
+  response["target"] = blockedUser.username;
+  session->connection()->getLoop()->queueInLoop(
+      [this, session, response]()
+      {
+        session->sendJson(response);
+        sendFriends(session);
+        sendBlockedUsers(session);
+      });
+
+  JsonObject event;
+  event["type"] = "friend_request_result";
+  event["success"] = "true";
+  event["action"] = "removed";
+  event["peer"] = username;
+  sendToUser(blockedUser.username, event);
+  const std::vector<muduo::net::TcpConnectionPtr> peerConnections =
+      userManager_.findAll(blockedUser.username);
+  for (std::size_t i = 0; i < peerConnections.size(); ++i)
+  {
+    const ChatSessionPtr peerSession = findSession(peerConnections[i]);
+    if (peerSession)
+    {
+      sendFriends(peerSession);
+      sendFriendRequests(peerSession);
+    }
+  }
+}
+
+void ChatServer::unblockUser(const ChatSessionPtr& session,
+                             const std::string& target)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    session->sendJson(makeErrorResponse("user record not found"));
+    return;
+  }
+
+  User targetUser;
+  if (!storage_.findUserByUsername(target, &targetUser))
+  {
+    session->sendJson(makeErrorResponse("blocked user not found"));
+    return;
+  }
+  std::string error;
+  if (!friendService_.unblockUser(user.id, targetUser.username, &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject response;
+  response["type"] = "block_result";
+  response["success"] = "true";
+  response["action"] = "unblocked";
+  response["target"] = targetUser.username;
+  session->sendJson(response);
+  sendBlockedUsers(session);
 }
 
 void ChatServer::sendPrivate(const ChatSessionPtr& session,
                              const std::string& target,
-                             const std::string& message)
+                             const std::string& message,
+                             const std::string& clientMessageId,
+                             const std::string& replyToMessageIdText)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string from;
   if (!requireLoggedIn(session, &from))
   {
@@ -398,195 +1414,333 @@ void ChatServer::sendPrivate(const ChatSessionPtr& session,
   }
   if (!isValidName(target))
   {
-    session->sendJson(makeErrorResponse("invalid target username"));
+    session->sendJson(makeMessageError("invalid target username",
+                                       clientMessageId));
     return;
   }
+  User targetUser;
+  if (!storage_.findUserByUsername(target, &targetUser))
+  {
+    session->sendJson(makeMessageError("target user not found",
+                                       clientMessageId));
+    return;
+  }
+  const std::string canonicalTarget = targetUser.username;
   if (message.empty())
   {
-    session->sendJson(makeErrorResponse("message cannot be empty"));
+    session->sendJson(makeMessageError("message cannot be empty",
+                                       clientMessageId));
+    return;
+  }
+  if (message.size() > kMaxRequestLineBytes / 2)
+  {
+    session->sendJson(makeMessageError("message is too large",
+                                       clientMessageId));
+    return;
+  }
+  if (!isValidCallId(clientMessageId))
+  {
+    session->sendJson(makeMessageError("invalid client_message_id",
+                                       clientMessageId));
+    return;
+  }
+  const int64_t replyToMessageId = parsePositiveInt64(replyToMessageIdText);
+  if (!replyToMessageIdText.empty() && replyToMessageId <= 0)
+  {
+    session->sendJson(makeMessageError("invalid reply_to_message_id",
+                                       clientMessageId));
+    return;
+  }
+  if (!friendService_.areFriends(from, canonicalTarget))
+  {
+    session->sendJson(makeMessageError(
+        "private messages are limited to accepted friends",
+        clientMessageId));
     return;
   }
 
   const int64_t createdAt = currentTimeSeconds();
-  int64_t messageId = 0;
+  Message savedMessage;
+  bool inserted = false;
+  std::string error;
   if (!storage_.savePrivateMessage(from,
-                                   target,
+                                   canonicalTarget,
                                    message,
+                                   clientMessageId,
+                                   replyToMessageId,
                                    createdAt,
-                                   &messageId))
+                                   &savedMessage,
+                                   &inserted,
+                                   &error))
   {
-    session->sendJson(makeErrorResponse("failed to save private message"));
+    session->sendJson(makeMessageError(error, clientMessageId));
     return;
   }
 
-  const muduo::net::TcpConnectionPtr targetConnection =
-      userManager_.find(target);
-  if (targetConnection)
+  const std::vector<muduo::net::TcpConnectionPtr> targetConnections =
+      userManager_.findAll(canonicalTarget);
+  if (inserted)
   {
     JsonObject event;
     event["type"] = "private";
     event["from"] = from;
+    event["target"] = canonicalTarget;
     event["message"] = message;
-    event["id"] = int64ToString(messageId);
-    event["created_at"] = int64ToString(createdAt);
-    targetConnection->send(makeJsonLine(event));
-    JsonObject response = makeOkResponse("private message sent");
-    response["target"] = target;
-    response["id"] = int64ToString(messageId);
-    response["created_at"] = int64ToString(createdAt);
-    session->sendJson(response);
+    event["id"] = int64ToString(savedMessage.id);
+    event["created_at"] = int64ToString(savedMessage.createdAt);
+    event["persistence_status"] = "stored";
+    addMessageLifecycleFields(&event, savedMessage);
+    const std::string eventLine = makeJsonLine(event);
+    for (std::size_t i = 0; i < targetConnections.size(); ++i)
+    {
+      targetConnections[i]->send(eventLine);
+    }
+    const std::vector<muduo::net::TcpConnectionPtr> senderConnections =
+        userManager_.findAll(from);
+    for (std::size_t i = 0; i < senderConnections.size(); ++i)
+    {
+      if (senderConnections[i] != session->connection())
+      {
+        senderConnections[i]->send(eventLine);
+      }
+    }
   }
-  else
+  JsonObject response = makeOkResponse(
+      inserted ? "private message stored" : "private message already stored");
+  response["action"] = "message_ack";
+  response["persistence_status"] = "stored";
+  response["fanout_status"] = !inserted
+      ? "not_attempted_idempotent_replay"
+      : targetConnections.empty()
+      ? "not_attempted_no_connection"
+      : "attempted";
+  response["target"] = canonicalTarget;
+  response["id"] = int64ToString(savedMessage.id);
+  response["created_at"] = int64ToString(savedMessage.createdAt);
+  response["idempotent_replay"] = inserted ? "false" : "true";
+  addMessageLifecycleFields(&response, savedMessage);
+  session->sendJson(response);
+}
+
+void ChatServer::registerFile(const ChatSessionPtr& session,
+                              const JsonObject& request)
+{
+  if (!matchesInternalSecret(internalSecret_,
+                             fieldOrEmpty(request, "internal_secret")))
   {
-    JsonObject response = makeOkResponse("private message saved");
-    response["target"] = target;
-    response["id"] = int64ToString(messageId);
-    response["created_at"] = int64ToString(createdAt);
-    session->sendJson(response);
+    session->sendJson(makeErrorResponse(
+        "file registration is restricted to the upload gateway"));
+    return;
   }
+
+  User user;
+  std::string error;
+  if (!authService_.authenticate(fieldOrEmpty(request, "token"),
+                                 &user,
+                                 &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  FileRecord file;
+  file.fileId = fieldOrEmpty(request, "file_id");
+  file.userId = user.id;
+  file.uploader = user.username;
+  file.originalFilename = fieldOrEmpty(request, "original_filename");
+  file.storedFilename = fieldOrEmpty(request, "stored_filename");
+  file.mimeType = fieldOrEmpty(request, "mime_type");
+  file.size = parsePositiveInt64(fieldOrEmpty(request, "size"));
+  file.url = fieldOrEmpty(request, "url");
+  file.checksum = fieldOrEmpty(request, "checksum");
+  file.createdAt = currentTimeSeconds();
+
+  if (!isValidCallId(file.fileId) ||
+      !isSafeStoredFilename(file.storedFilename) ||
+      file.originalFilename.empty() ||
+      file.originalFilename.size() > 255 ||
+      file.storedFilename.empty() ||
+      file.storedFilename.size() > 160 ||
+      !isAllowedFileMime(file.mimeType) ||
+      file.size <= 0 ||
+      file.size > 25LL * 1024LL * 1024LL ||
+      !isSafeFileUrl(file.url) ||
+      file.url.size() > 512 ||
+      file.checksum.size() != 64 ||
+      !isHexString(file.checksum))
+  {
+    session->sendJson(makeErrorResponse("invalid file metadata"));
+    return;
+  }
+
+  if (!storage_.saveFile(file, &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject response;
+  response["type"] = "file_metadata";
+  response["success"] = "true";
+  response["file_id"] = file.fileId;
+  response["original_filename"] = file.originalFilename;
+  response["stored_filename"] = file.storedFilename;
+  response["mime_type"] = file.mimeType;
+  response["size"] = int64ToString(file.size);
+  response["url"] = file.url;
+  response["checksum"] = file.checksum;
+  session->sendJson(response);
+}
+
+void ChatServer::authorizeFileDownload(const ChatSessionPtr& session,
+                                       const JsonObject& request)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  if (!matchesInternalSecret(internalSecret_,
+                             fieldOrEmpty(request, "internal_secret")))
+  {
+    session->sendJson(makeErrorResponse("file access denied"));
+    return;
+  }
+
+  User user;
+  std::string error;
+  if (!authService_.authenticate(fieldOrEmpty(request, "token"),
+                                 &user,
+                                 &error))
+  {
+    session->sendJson(makeErrorResponse("file access denied"));
+    return;
+  }
+
+  const std::string fileId = fieldOrEmpty(request, "file_id");
+  FileRecord file;
+  if (!isValidCallId(fileId) ||
+      !storage_.findAccessibleFile(user.username, fileId, &file))
+  {
+    session->sendJson(makeErrorResponse("file access denied"));
+    return;
+  }
+
+  JsonObject response;
+  response["type"] = "file_download_authorized";
+  response["success"] = "true";
+  response["file_id"] = file.fileId;
+  response["stored_filename"] = file.storedFilename;
+  response["original_filename"] = file.originalFilename;
+  response["mime_type"] = file.mimeType;
+  response["size"] = int64ToString(file.size);
+  session->sendJson(response);
+}
+
+void ChatServer::sendFileMessage(const ChatSessionPtr& session,
+                                 const std::string& target,
+                                 const std::string& fileId,
+                                 const std::string& clientMessageId)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string from;
+  if (!requireLoggedIn(session, &from))
+  {
+    return;
+  }
+  User targetUser;
+  if (!isValidName(target) ||
+      !storage_.findUserByUsername(target, &targetUser) ||
+      !friendService_.areFriends(from, targetUser.username))
+  {
+    session->sendJson(makeMessageError(
+        "file messages are limited to accepted friends",
+        clientMessageId));
+    return;
+  }
+
+  FileRecord file;
+  if (!storage_.findFile(fileId, &file))
+  {
+    session->sendJson(makeMessageError("file metadata not found",
+                                       clientMessageId));
+    return;
+  }
+  if (file.uploader != from)
+  {
+    session->sendJson(makeMessageError("cannot send another user's upload",
+                                       clientMessageId));
+    return;
+  }
+  if (!isValidCallId(clientMessageId))
+  {
+    session->sendJson(makeMessageError("invalid client_message_id",
+                                       clientMessageId));
+    return;
+  }
+
+  const int64_t createdAt = currentTimeSeconds();
+  Message savedMessage;
+  bool inserted = false;
+  std::string error;
+  if (!storage_.savePrivateFileMessage(from,
+                                       targetUser.username,
+                                       fileId,
+                                       clientMessageId,
+                                       createdAt,
+                                       &savedMessage,
+                                       &inserted,
+                                       &error))
+  {
+    session->sendJson(makeMessageError(error, clientMessageId));
+    return;
+  }
+
+  const std::string eventLine =
+      buildFileMessageEvent(from,
+                            targetUser.username,
+                            savedMessage);
+  const std::vector<muduo::net::TcpConnectionPtr> targetConnections =
+      userManager_.findAll(targetUser.username);
+  if (inserted)
+  {
+    for (std::size_t i = 0; i < targetConnections.size(); ++i)
+    {
+      targetConnections[i]->send(eventLine);
+    }
+    const std::vector<muduo::net::TcpConnectionPtr> senderConnections =
+        userManager_.findAll(from);
+    for (std::size_t i = 0; i < senderConnections.size(); ++i)
+    {
+      if (senderConnections[i] != session->connection())
+      {
+        senderConnections[i]->send(eventLine);
+      }
+    }
+  }
+
+  JsonObject response = makeOkResponse(
+      inserted ? "file message stored" : "file message already stored");
+  response["action"] = "message_ack";
+  response["persistence_status"] = "stored";
+  response["fanout_status"] = !inserted
+      ? "not_attempted_idempotent_replay"
+      : targetConnections.empty()
+      ? "not_attempted_no_connection"
+      : "attempted";
+  response["target"] = targetUser.username;
+  response["id"] = int64ToString(savedMessage.id);
+  response["created_at"] = int64ToString(savedMessage.createdAt);
+  response["idempotent_replay"] = inserted ? "false" : "true";
+  response["file_id"] = file.fileId;
+  response["original_filename"] = file.originalFilename;
+  response["mime_type"] = file.mimeType;
+  response["size"] = int64ToString(file.size);
+  response["checksum"] = file.checksum;
+  addMessageLifecycleFields(&response, savedMessage);
+  session->sendJson(response);
 }
 
 void ChatServer::createRoom(const ChatSessionPtr& session,
                             const std::string& room)
 {
-  std::string username;
-  if (!requireLoggedIn(session, &username))
-  {
-    return;
-  }
-
-  std::string error;
-  if (!roomManager_.createRoom(room, &error))
-  {
-    session->sendJson(makeErrorResponse(error));
-    return;
-  }
-  session->sendJson(makeOkResponse("room created"));
-}
-
-void ChatServer::joinRoom(const ChatSessionPtr& session,
-                          const std::string& room)
-{
-  std::string username;
-  if (!requireLoggedIn(session, &username))
-  {
-    return;
-  }
-
-  std::string error;
-  if (!roomManager_.joinRoom(room, username, &error))
-  {
-    session->sendJson(makeErrorResponse(error));
-    return;
-  }
-  session->sendJson(makeOkResponse("joined room"));
-}
-
-void ChatServer::leaveRoom(const ChatSessionPtr& session,
-                           const std::string& room)
-{
-  std::string username;
-  if (!requireLoggedIn(session, &username))
-  {
-    return;
-  }
-
-  std::string error;
-  if (!roomManager_.leaveRoom(room, username, &error))
-  {
-    session->sendJson(makeErrorResponse(error));
-    return;
-  }
-  session->sendJson(makeOkResponse("left room"));
-}
-
-void ChatServer::sendRoomMessage(const ChatSessionPtr& session,
-                                 const std::string& room,
-                                 const std::string& message)
-{
-  std::string username;
-  if (!requireLoggedIn(session, &username))
-  {
-    return;
-  }
-  if (message.empty())
-  {
-    session->sendJson(makeErrorResponse("message cannot be empty"));
-    return;
-  }
-
-  std::vector<std::string> members;
-  std::string error;
-  if (!roomManager_.membersForMessage(room, username, &members, &error))
-  {
-    session->sendJson(makeErrorResponse(error));
-    return;
-  }
-
-  const int64_t createdAt = currentTimeSeconds();
-  int64_t messageId = 0;
-  if (!storage_.saveRoomMessage(room,
-                                username,
-                                message,
-                                createdAt,
-                                &messageId))
-  {
-    session->sendJson(makeErrorResponse("failed to save room message"));
-    return;
-  }
-
-  JsonObject event;
-  event["type"] = "room";
-  event["room"] = room;
-  event["from"] = username;
-  event["message"] = message;
-  event["id"] = int64ToString(messageId);
-  event["created_at"] = int64ToString(createdAt);
-
-  const std::string eventLine = makeJsonLine(event);
-  const std::vector<muduo::net::TcpConnectionPtr> connections =
-      userManager_.findMany(members);
-  for (std::vector<muduo::net::TcpConnectionPtr>::const_iterator it =
-           connections.begin();
-       it != connections.end();
-       ++it)
-  {
-    if (*it)
-    {
-      (*it)->send(eventLine);
-    }
-  }
-}
-
-void ChatServer::sendPrivateHistory(const ChatSessionPtr& session,
-                                    const std::string& peer,
-                                    const std::string& limitText,
-                                    const std::string& beforeText)
-{
-  std::string username;
-  if (!requireLoggedIn(session, &username))
-  {
-    return;
-  }
-  if (!isValidName(peer))
-  {
-    session->sendJson(makeErrorResponse("invalid peer username"));
-    return;
-  }
-
-  const std::vector<Message> messages =
-      storage_.loadPrivateHistory(username,
-                                  peer,
-                                  parseHistoryLimit(limitText),
-                                  parseBeforeTimestamp(beforeText));
-  session->connection()->send(buildPrivateHistoryResponse(peer, messages));
-}
-
-void ChatServer::sendRoomHistory(const ChatSessionPtr& session,
-                                 const std::string& room,
-                                 const std::string& limitText,
-                                 const std::string& beforeText)
-{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -598,6 +1752,367 @@ void ChatServer::sendRoomHistory(const ChatSessionPtr& session,
     return;
   }
 
+  std::string error;
+  if (!storage_.createRoom(room, username, currentTimeSeconds(), &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+  session->sendJson(makeOkResponse("room created"));
+}
+
+void ChatServer::joinRoom(const ChatSessionPtr& session,
+                          const std::string& room)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  if (!isValidName(room))
+  {
+    session->sendJson(makeErrorResponse("invalid room name"));
+    return;
+  }
+
+  std::string error;
+  if (!storage_.joinRoom(room,
+                         username,
+                         currentTimeSeconds(),
+                         &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+  session->sendJson(makeOkResponse("joined room"));
+}
+
+void ChatServer::leaveRoom(const ChatSessionPtr& session,
+                           const std::string& room)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  if (!isValidName(room))
+  {
+    session->sendJson(makeErrorResponse("invalid room name"));
+    return;
+  }
+
+  std::string error;
+  if (!storage_.leaveRoom(room, username, &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+  session->sendJson(makeOkResponse("left room"));
+}
+
+void ChatServer::sendRoomMessage(const ChatSessionPtr& session,
+                                 const std::string& room,
+                                 const std::string& message,
+                                 const std::string& clientMessageId,
+                                 const std::string& replyToMessageIdText)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  if (message.empty())
+  {
+    session->sendJson(makeMessageError("message cannot be empty",
+                                       clientMessageId));
+    return;
+  }
+  if (!isValidCallId(clientMessageId))
+  {
+    session->sendJson(makeMessageError("invalid client_message_id",
+                                       clientMessageId));
+    return;
+  }
+  const int64_t replyToMessageId = parsePositiveInt64(replyToMessageIdText);
+  if (!replyToMessageIdText.empty() && replyToMessageId <= 0)
+  {
+    session->sendJson(makeMessageError("invalid reply_to_message_id",
+                                       clientMessageId));
+    return;
+  }
+
+  std::vector<std::string> members;
+  std::string error;
+  if (!storage_.roomMembersForUser(room, username, &members, &error))
+  {
+    session->sendJson(makeMessageError(error, clientMessageId));
+    return;
+  }
+
+  const int64_t createdAt = currentTimeSeconds();
+  Message savedMessage;
+  bool inserted = false;
+  if (!storage_.saveRoomMessage(room,
+                                username,
+                                message,
+                                clientMessageId,
+                                replyToMessageId,
+                                createdAt,
+                                &savedMessage,
+                                &inserted,
+                                &error))
+  {
+    session->sendJson(makeMessageError(error, clientMessageId));
+    return;
+  }
+
+  JsonObject event;
+  event["type"] = "room";
+  event["room"] = room;
+  event["from"] = username;
+  event["message"] = message;
+  event["id"] = int64ToString(savedMessage.id);
+  event["created_at"] = int64ToString(savedMessage.createdAt);
+  event["persistence_status"] = "stored";
+  addMessageLifecycleFields(&event, savedMessage);
+
+  if (inserted)
+  {
+    const std::string eventLine = makeJsonLine(event);
+    const std::vector<muduo::net::TcpConnectionPtr> connections =
+        userManager_.findMany(members);
+    for (std::vector<muduo::net::TcpConnectionPtr>::const_iterator it =
+             connections.begin();
+         it != connections.end();
+         ++it)
+    {
+      if (*it)
+      {
+        (*it)->send(eventLine);
+      }
+    }
+  }
+
+  JsonObject response = makeOkResponse(
+      inserted ? "room message stored" : "room message already stored");
+  response["action"] = "message_ack";
+  response["room"] = room;
+  response["id"] = int64ToString(savedMessage.id);
+  response["created_at"] = int64ToString(savedMessage.createdAt);
+  response["persistence_status"] = "stored";
+  response["fanout_status"] = inserted ? "attempted"
+                                        : "not_attempted_idempotent_replay";
+  response["idempotent_replay"] = inserted ? "false" : "true";
+  addMessageLifecycleFields(&response, savedMessage);
+  session->sendJson(response);
+}
+
+void ChatServer::updateMessageReceipt(const ChatSessionPtr& session,
+                                      const std::string& messageIdText,
+                                      bool read)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  const int64_t messageId = parsePositiveInt64(messageIdText);
+  User user;
+  Message existing;
+  if (messageId <= 0 || !storage_.findUserByUsername(username, &user) ||
+      !storage_.findMessage(messageId, &existing))
+  {
+    session->sendJson(makeErrorResponse("message not found"));
+    return;
+  }
+
+  std::vector<std::string> roomMembers;
+  std::string error;
+  if (existing.conversationType == "private")
+  {
+    if (existing.receiver != username ||
+        !friendService_.areFriends(existing.sender, existing.receiver))
+    {
+      session->sendJson(makeErrorResponse("message receipt not allowed"));
+      return;
+    }
+  }
+  else if (!storage_.roomMembersForUser(existing.roomId,
+                                        username,
+                                        &roomMembers,
+                                        &error))
+  {
+    session->sendJson(makeErrorResponse("message receipt not allowed"));
+    return;
+  }
+
+  Message updated;
+  if (!storage_.recordMessageReceipt(
+          messageId,
+          user.id,
+          PasswordHasher::tokenDigest(session->sessionToken()),
+          read,
+          currentTimeSeconds(),
+          &updated,
+          &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject event;
+  event["type"] = "message_receipt";
+  event["message_id"] = int64ToString(updated.id);
+  event["status"] = read ? "read" : "delivered";
+  event["delivered_device_count"] =
+      int64ToString(updated.deliveredDeviceCount);
+  event["read"] = updated.read ? "true" : "false";
+  event["conversation_type"] = updated.conversationType;
+  event["conversation_id"] = updated.conversationId;
+  if (updated.conversationType == "private")
+  {
+    sendToUser(updated.sender, event);
+    sendToUser(updated.receiver, event);
+  }
+  else
+  {
+    const std::string line = makeJsonLine(event);
+    const std::vector<muduo::net::TcpConnectionPtr> connections =
+        userManager_.findMany(roomMembers);
+    for (std::size_t i = 0; i < connections.size(); ++i)
+    {
+      connections[i]->send(line);
+    }
+  }
+}
+
+void ChatServer::recallMessage(const ChatSessionPtr& session,
+                               const std::string& messageIdText)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  const int64_t messageId = parsePositiveInt64(messageIdText);
+  Message existing;
+  if (messageId <= 0 || !storage_.findMessage(messageId, &existing))
+  {
+    session->sendJson(makeErrorResponse("message not found"));
+    return;
+  }
+
+  std::vector<std::string> roomMembers;
+  std::string error;
+  if (existing.conversationType == "room" &&
+      !storage_.roomMembersForUser(existing.roomId,
+                                   username,
+                                   &roomMembers,
+                                   &error))
+  {
+    session->sendJson(makeErrorResponse("message recall not allowed"));
+    return;
+  }
+
+  Message recalled;
+  if (!storage_.recallMessage(username,
+                              messageId,
+                              currentTimeSeconds(),
+                              &recalled,
+                              &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
+  JsonObject event;
+  event["type"] = "message_recalled";
+  event["message_id"] = int64ToString(recalled.id);
+  event["sender"] = recalled.sender;
+  event["conversation_type"] = recalled.conversationType;
+  event["conversation_id"] = recalled.conversationId;
+  event["recalled_at"] = int64ToString(recalled.recalledAt);
+  if (recalled.conversationType == "private")
+  {
+    sendToUser(recalled.sender, event);
+    sendToUser(recalled.receiver, event);
+  }
+  else
+  {
+    const std::string line = makeJsonLine(event);
+    const std::vector<muduo::net::TcpConnectionPtr> connections =
+        userManager_.findMany(roomMembers);
+    for (std::size_t i = 0; i < connections.size(); ++i)
+    {
+      connections[i]->send(line);
+    }
+  }
+}
+
+void ChatServer::sendPrivateHistory(const ChatSessionPtr& session,
+                                    const std::string& peer,
+                                    const std::string& limitText,
+                                    const std::string& beforeText)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  if (!isValidName(peer))
+  {
+    session->sendJson(makeErrorResponse("invalid peer username"));
+    return;
+  }
+  User peerUser;
+  if (!storage_.findUserByUsername(peer, &peerUser) ||
+      !friendService_.areFriends(username, peerUser.username))
+  {
+    session->sendJson(makeErrorResponse(
+        "private history is limited to accepted friends"));
+    return;
+  }
+
+  const std::vector<Message> messages =
+      storage_.loadPrivateHistory(username,
+                                  peerUser.username,
+                                  parseHistoryLimit(limitText),
+                                  parseBeforeTimestamp(beforeText));
+  session->connection()->send(
+      buildPrivateHistoryResponse(peerUser.username, messages));
+}
+
+void ChatServer::sendRoomHistory(const ChatSessionPtr& session,
+                                 const std::string& room,
+                                 const std::string& limitText,
+                                 const std::string& beforeText)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+  if (!isValidName(room))
+  {
+    session->sendJson(makeErrorResponse("invalid room name"));
+    return;
+  }
+
+  std::vector<std::string> members;
+  std::string error;
+  if (!storage_.roomMembersForUser(room, username, &members, &error))
+  {
+    session->sendJson(makeErrorResponse(error));
+    return;
+  }
+
   const std::vector<Message> messages =
       storage_.loadRoomHistory(room,
                                parseHistoryLimit(limitText),
@@ -605,9 +2120,95 @@ void ChatServer::sendRoomHistory(const ChatSessionPtr& session,
   session->connection()->send(buildRoomHistoryResponse(room, messages));
 }
 
+void ChatServer::searchHistory(const ChatSessionPtr& session,
+                               const std::string& conversationType,
+                               const std::string& conversationId,
+                               const std::string& queryText,
+                               const std::string& limitText,
+                               const std::string& beforeMessageIdText)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  std::string username;
+  if (!requireLoggedIn(session, &username))
+  {
+    return;
+  }
+
+  const std::string query = trimCopy(queryText);
+  if (query.empty() || query.size() > kMaxSearchQueryBytes)
+  {
+    session->sendJson(makeErrorResponse(
+        "search query must contain 1 to 200 bytes"));
+    return;
+  }
+  if (conversationType != "private" && conversationType != "room")
+  {
+    session->sendJson(makeErrorResponse("invalid conversation type"));
+    return;
+  }
+  if (!isValidName(conversationId))
+  {
+    session->sendJson(makeErrorResponse("invalid conversation id"));
+    return;
+  }
+
+  const int64_t beforeMessageId = parsePositiveInt64(beforeMessageIdText);
+  if (!beforeMessageIdText.empty() && beforeMessageId <= 0)
+  {
+    session->sendJson(makeErrorResponse("invalid before_message_id"));
+    return;
+  }
+
+  std::string publicConversationId = conversationId;
+  std::string storageConversationId;
+  if (conversationType == "private")
+  {
+    User peer;
+    if (!storage_.findUserByUsername(conversationId, &peer) ||
+        !friendService_.areFriends(username, peer.username))
+    {
+      session->sendJson(makeErrorResponse(
+          "private search is limited to accepted friends"));
+      return;
+    }
+    publicConversationId = peer.username;
+    storageConversationId =
+        ChatStorage::privateConversationId(username, peer.username);
+  }
+  else
+  {
+    std::vector<std::string> members;
+    std::string error;
+    if (!storage_.roomMembersForUser(conversationId,
+                                     username,
+                                     &members,
+                                     &error))
+    {
+      session->sendJson(makeErrorResponse(error));
+      return;
+    }
+    storageConversationId = conversationId;
+  }
+
+  bool hasMore = false;
+  const std::vector<Message> messages = storage_.searchMessages(
+      conversationType,
+      storageConversationId,
+      query,
+      parseSearchLimit(limitText),
+      beforeMessageId,
+      &hasMore);
+  session->connection()->send(buildHistorySearchResponse(conversationType,
+                                                         publicConversationId,
+                                                         query,
+                                                         messages,
+                                                         hasMore));
+}
+
 void ChatServer::handleCallRequest(const ChatSessionPtr& session,
                                    const JsonObject& request)
 {
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
   std::string username;
   if (!requireLoggedIn(session, &username))
   {
@@ -615,7 +2216,7 @@ void ChatServer::handleCallRequest(const ChatSessionPtr& session,
   }
 
   const std::string type = fieldOrEmpty(request, "type");
-  const std::string target = fieldOrEmpty(request, "to");
+  std::string target = fieldOrEmpty(request, "to");
   const std::string callId = fieldOrEmpty(request, "call_id");
 
   if (!isValidName(target))
@@ -625,6 +2226,15 @@ void ChatServer::handleCallRequest(const ChatSessionPtr& session,
                                     "invalid_target"));
     return;
   }
+  User targetUser;
+  if (!storage_.findUserByUsername(target, &targetUser))
+  {
+    session->sendJson(makeCallError(username,
+                                    callId,
+                                    "target_not_found"));
+    return;
+  }
+  target = targetUser.username;
   if (!isValidCallId(callId))
   {
     session->sendJson(makeCallError(username,
@@ -642,6 +2252,13 @@ void ChatServer::handleCallRequest(const ChatSessionPtr& session,
 
   if (type == "call_invite")
   {
+    if (!friendService_.areFriends(username, target))
+    {
+      session->sendJson(makeCallError(username,
+                                      callId,
+                                      "friendship_required"));
+      return;
+    }
     if (fieldOrEmpty(request, "media") != "video")
     {
       session->sendJson(makeCallError(username,
@@ -888,6 +2505,153 @@ bool ChatServer::requireLoggedIn(const ChatSessionPtr& session,
   return true;
 }
 
+bool ChatServer::bindAuthenticatedSession(const ChatSessionPtr& session,
+                                          const User& user,
+                                          const std::string& token,
+                                          std::string* error)
+{
+  bool becameOnline = false;
+  if (!userManager_.login(user.username,
+                          session->connection(),
+                          &becameOnline,
+                          error))
+  {
+    return false;
+  }
+  session->setAuthenticated(user.username, token);
+  if (becameOnline)
+  {
+    notifyFriendPresence(user.username, true);
+  }
+  return true;
+}
+
+void ChatServer::clearAuthenticatedSessionLocked(
+    const ChatSessionPtr& session)
+{
+  const std::string username = session->username();
+  if (username.empty())
+  {
+    return;
+  }
+
+  bool becameOffline = false;
+  userManager_.logout(username, session->connection(), &becameOffline);
+  if (becameOffline)
+  {
+    CallDisconnectEvent callEvent;
+    if (callManager_.removeUser(username, &callEvent))
+    {
+      std::string type = "call_hangup";
+      if (callEvent.disconnectedState == kCallCalling)
+      {
+        type = "call_cancel";
+      }
+      else if (callEvent.disconnectedState == kCallRinging)
+      {
+        type = "call_reject";
+      }
+      sendToUser(callEvent.peer,
+                 makeCallEvent(type,
+                               username,
+                               callEvent.peer,
+                               callEvent.callId,
+                               "peer_disconnected"));
+    }
+    notifyFriendPresence(username, false);
+  }
+  session->clearAuthentication();
+}
+
+void ChatServer::disconnectSessionIdLocked(const std::string& username,
+                                           const std::string& sessionId,
+                                           const std::string& reason)
+{
+  const std::vector<muduo::net::TcpConnectionPtr> connections =
+      userManager_.findAll(username);
+  for (std::size_t i = 0; i < connections.size(); ++i)
+  {
+    const ChatSessionPtr target = sessionFromConnection(connections[i]);
+    if (!target || target->sessionToken().empty() ||
+        !PasswordHasher::constantTimeEquals(
+            PasswordHasher::tokenDigest(target->sessionToken()), sessionId))
+    {
+      continue;
+    }
+
+    JsonObject event;
+    event["type"] = "session_revoked";
+    event["session_id"] = sessionId;
+    event["reason"] = reason;
+    target->sendJson(event);
+    clearAuthenticatedSessionLocked(target);
+    target->connection()->shutdown();
+  }
+}
+
+void ChatServer::disconnectOtherSessionsLocked(
+    const std::string& username,
+    const std::string& currentSessionId,
+    const std::string& reason)
+{
+  const std::vector<muduo::net::TcpConnectionPtr> connections =
+      userManager_.findAll(username);
+  for (std::size_t i = 0; i < connections.size(); ++i)
+  {
+    const ChatSessionPtr target = sessionFromConnection(connections[i]);
+    if (!target || target->sessionToken().empty())
+    {
+      continue;
+    }
+    const std::string sessionId =
+        PasswordHasher::tokenDigest(target->sessionToken());
+    if (PasswordHasher::constantTimeEquals(sessionId, currentSessionId))
+    {
+      continue;
+    }
+
+    JsonObject event;
+    event["type"] = "session_revoked";
+    event["session_id"] = sessionId;
+    event["reason"] = reason;
+    target->sendJson(event);
+    clearAuthenticatedSessionLocked(target);
+    target->connection()->shutdown();
+  }
+}
+
+void ChatServer::notifyFriendPresence(const std::string& username,
+                                      bool online)
+{
+  std::lock_guard<std::recursive_mutex> accessLock(accessControlMutex_);
+  User user;
+  if (!storage_.findUserByUsername(username, &user))
+  {
+    return;
+  }
+  const std::vector<UserSummary> friends = friendService_.friends(user.id);
+  JsonObject event;
+  event["type"] = online ? "friend_online" : "friend_offline";
+  event["username"] = username;
+  event["online"] = online ? "true" : "false";
+  for (std::size_t i = 0; i < friends.size(); ++i)
+  {
+    sendToUser(friends[i].username, event);
+  }
+}
+
+void ChatServer::sendToUser(const std::string& username,
+                            const JsonObject& event)
+{
+  const std::string line = makeJsonLine(event);
+  const std::vector<muduo::net::TcpConnectionPtr> connections =
+      userManager_.findAll(username);
+  for (std::size_t i = 0; i < connections.size(); ++i)
+  {
+    connections[i]->send(line);
+  }
+}
+
 int64_t ChatServer::requestLatencyMicros(
     const JsonObject& request,
     muduo::Timestamp receiveTime) const
@@ -912,7 +2676,7 @@ void ChatServer::printPerformanceStats()
 {
   const MetricsSnapshot snapshot =
       metrics_.snapshotAndReset(userManager_.onlineCount(),
-                                roomManager_.roomCount(),
+                                storage_.activeRoomCount(),
                                 kMetricsIntervalSeconds);
 
   std::ostringstream stream;

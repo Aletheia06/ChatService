@@ -25,7 +25,13 @@ class MessageBubble : public QWidget
                          const QString& room,
                          Kind kind,
                          qint64 createdAt = 0,
+                         bool allowReply = false,
+                         bool allowRecall = false,
                          QWidget* parent = nullptr);
+
+ signals:
+  void replyRequested();
+  void recallRequested();
 
  private:
   QString kindName() const;

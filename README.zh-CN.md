@@ -6,6 +6,91 @@ ChatService 是一个基于 muduo 的 TCP 聊天系统，支持登录、在线�
 
 当前版本增加了 SQLite 持久化：私聊消息和房间消息会写入服务端数据库，客户端重新登录后可以按会话加载历史消息。
 
+## 本地/测试环境架构升级（尚未线上部署）
+
+本次改造已经在本地完成并验证，但**没有部署到生产域名**。
+
+- 密码使用 OpenSSL PBKDF2-HMAC-SHA256、随机 16 字节盐和 210,000 次迭代；
+- 会话令牌为随机 256 位值，数据库只保存 SHA-256 摘要；
+- SQLite 迁移新增 `users`、`sessions`、`friendships`、
+  `friend_requests`、`rooms`、`room_members`、`files`，原有
+  `messages` 数据保留；
+- 私聊、私聊历史、文件消息和视频通话仅允许已接受的好友；
+- 在线/离线状态只广播给好友；
+- 文件通过 HTTP `POST /api/upload` 上传，TCP/WebSocket 只传元数据，
+  默认上限 25 MiB，并使用 MIME 白名单和 UUID 存储名；
+- 原有 WebRTC 媒体链路和视频信令消息保持不变；
+- Qt 已支持注册和密码登录；好友管理、图片/文件发送本轮以 Web 为主。
+
+完整协议见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
+
+迁移前必须备份数据库：
+
+```powershell
+.\tools\backup_database.ps1 -Database .\chat_history.sqlite3
+```
+
+脚本使用 SQLite 在线备份 API，并对备份执行 `PRAGMA integrity_check`、
+输出 SHA-256 摘要，并写入包含 UTC 时间、完整性结果和文件哈希的 `manifest.json`，
+同时生成独立的 `manifest.sha256`。SQLite `.backup` 生成的数据库才是规范恢复输入；
+原始数据库与 WAL/SHM 副本只用于诊断，不保证构成同一时间点的恢复集。独立清单摘要
+可发现意外不一致，但不是数字签名。`-OutputRoot` 同时支持相对路径和绝对路径。
+备份写入 Git 已忽略的目录，迁移期间必须保留，用于回滚。
+
+### 本地验证命令
+
+```sh
+sudo apt install cmake build-essential libboost-dev libsqlite3-dev libssl-dev
+cmake -S . -B build -DCHATSERVICE_BUILD_TESTS=ON
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+
+cd ws-gateway
+npm install
+npm run check
+npm test
+```
+
+隔离的服务端与网关启动后，必须单独运行真实 HTTP 上传链路，不能只依赖带可选分支的
+TCP 测试：
+
+```sh
+CHAT_TEST_UPLOAD_BASE=http://127.0.0.1:9000 \
+  node tests/e2e_http_upload_test.js
+```
+
+启动服务端和网关时，必须给两者配置同一个未提交到 Git 的内部上传密钥，长度至少
+32 个字符。例如在同一个本地测试 shell 中：
+
+```sh
+export CHATSERVICE_INTERNAL_SECRET="$(openssl rand -hex 32)"
+./build/bin/chat_server --db /tmp/chatservice-local.sqlite3 &
+cd ws-gateway
+npm start
+```
+
+缺少该值时文字聊天仍可用，但 `POST /api/upload` 会以 HTTP 503 安全失败。普通用户
+上传仍必须提供 Bearer 会话令牌；内部密钥只保护本机网关到 C++ 服务的元数据注册边界。
+
+### 手工测试清单
+
+1. 备份数据库并确认完整性为 `ok`；
+2. 注册两个用户，验证重复用户名和错误密码被拒绝；
+3. 完成好友申请、接受和持久好友列表；
+4. 验证断线/重连时好友收到离线/在线状态；
+5. 验证好友文本消息和历史记录；
+6. 验证图片预览、普通文件下载、大小限制和 MIME 拒绝；
+7. 验证视频邀请、接受、拒绝、挂断和 WebRTC 信令；
+8. 编译 Qt，验证注册、密码登录、文本、房间和历史；
+9. 在测试环境通过 Nginx 验证 `/` 与 `/ws`，上传则通过回环端口 9000 运行强制 HTTP
+   E2E；
+10. 验证普通客户端即使有有效用户令牌，也不能直接伪造 `register_file`；
+11. 全部通过后再安排生产数据库备份和部署。
+
+网关内部的 `GET /uploads/...` 仍不校验身份。本阶段的 Nginx 模板刻意不暴露上传与
+下载路由；必须保持 9000 端口仅回环可达。计划中的下载鉴权完成前，不应在公网环境
+部署敏感文件。
+
 ## 目录结构
 
 ```text
@@ -32,7 +117,7 @@ ChatService/
 git clone <your-repo-url> ChatService
 cd ChatService
 sudo apt update
-sudo apt install cmake build-essential libboost-dev sqlite3 libsqlite3-dev
+sudo apt install cmake build-essential libboost-dev sqlite3 libsqlite3-dev libssl-dev
 ```
 
 然后在仓库根目录配置并编译：
@@ -68,10 +153,12 @@ CHATSERVICE_DB_PATH=/var/lib/chatservice/chat_history.sqlite3 ./build/bin/chat_s
 
 这两个概念必须分开：
 
-- 服务端监听地址在 `common/Config.h` 里配置，例如云服务器上可以使用 `0.0.0.0` 监听所有网卡。
-- Qt 客户端默认连接地址在 `qt-client/src/ClientConfig.h` 里配置，当前默认是 `47.109.187.23:8888`。
+- 当前仓库服务端监听地址在 `common/Config.h` 里配置为 `127.0.0.1:8888`。
+- Qt 客户端默认连接本地 TLS 测试入口 `localhost:9443`。
 
-不要把服务端的 `kServerHost` 改成公网 IP。公网部署时，服务端通常应该绑定 `0.0.0.0`，客户端才连接公网 IP。
+`chat_server` 的 8888 明文监听器只能保留在回环地址。Qt 使用 `QSslSocket` 严格校验
+证书链和主机名，再由 `tools/tls-proxy.js` 把 TLS 流量转发到回环监听器；没有明文回退。
+命令行客户端仍是固定回环地址的本地测试工具，不是公网客户端。当前云目标未知，未执行部署。
 
 ## Qt 图形客户端从 0 构建
 
@@ -137,7 +224,9 @@ cmake --build build-qt-client
 
 ## Qt 客户端使用方式
 
-普通用户打开客户端后只需要输入用户名并登录。Host 和 Port 默认隐藏，默认连接 `47.109.187.23:8888`。
+普通用户打开客户端后需要输入用户名和密码登录。Host 和 Port 默认隐藏，默认连接
+`localhost:9443`。本地自签测试 CA 可通过 `CHATSERVICE_CA_CERT` 指定；系统已信任的
+正式证书不需要该变量。
 
 如果需要连接本地测试服务端或其他服务器，点击登录页的 `Advanced Settings`，手动修改 Host 和 Port。
 
@@ -233,7 +322,7 @@ private:alice:bob
 登录：
 
 ```json
-{"type":"login","username":"alice"}
+{"type":"login","username":"alice","password":"correct horse battery staple"}
 ```
 
 在线用户：
@@ -264,6 +353,13 @@ private:alice:bob
 {"type":"history_room","room":"lobby","limit":50}
 ```
 
+在当前有权访问的会话中搜索文字消息：
+
+```json
+{"type":"search_history","conversation_type":"private","conversation_id":"bob","query":"发布阻塞","limit":20}
+{"type":"search_history","conversation_type":"room","conversation_id":"lobby","query":"部署","before_message_id":"42"}
+```
+
 历史响应示例：
 
 ```json
@@ -282,7 +378,8 @@ private:alice:bob
 支持命令：
 
 ```text
-LOGIN alice
+REGISTER alice password123 Alice
+LOGIN alice password123
 LOGOUT
 USERS
 PRIVATE bob hello
@@ -292,6 +389,8 @@ LEAVE lobby
 ROOM_MSG lobby hello everyone
 HISTORY_PRIVATE bob 50
 HISTORY_ROOM lobby 50
+SEARCH_PRIVATE bob 查询内容
+SEARCH_ROOM lobby 查询内容
 ```
 
 退出命令行客户端：
@@ -301,6 +400,10 @@ HISTORY_ROOM lobby 50
 ```
 
 ## 压力测试
+
+C++ 压测工具会在专用测试数据库中为 `stress_N` 注册测试账号、完成密码登录、加入
+各自的测试房间，再发送房间消息。`stress-test/` 下的 Python 压测工具还会在私聊模式
+中先建立成对好友关系；账号/好友准备发生在正式消息计时之前。不要把压测指向生产库。
 
 构建后运行：
 

@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Chat Login</title>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=20260716-ui3">
   </head>
   <body>
     <section id="loginView" class="login-view" aria-labelledby="loginTitle">
@@ -16,6 +16,16 @@
           <input id="usernameInput" type="text" placeholder="alice" autocomplete="username" maxlength="32">
         </label>
 
+        <label class="form-row">
+          <span>Display name</span>
+          <input id="displayNameInput" type="text" placeholder="Alice" autocomplete="name" maxlength="64">
+        </label>
+
+        <label class="form-row">
+          <span>Password</span>
+          <input id="passwordInput" type="password" autocomplete="current-password" minlength="8" maxlength="128">
+        </label>
+
         <div id="advancedPanel" class="advanced-panel" hidden>
           <label class="form-row">
             <span>Gateway</span>
@@ -25,6 +35,7 @@
 
         <div class="login-actions">
           <button id="advancedButton" class="secondary-button" type="button" aria-expanded="false">Advanced Settings</button>
+          <button id="registerButton" class="secondary-button" type="button">Register</button>
           <button id="loginButton" type="submit">Login</button>
         </div>
 
@@ -33,38 +44,102 @@
     </section>
 
     <section id="mainView" class="app-shell" hidden aria-label="Chat Client">
-      <aside class="sidebar">
-        <section class="sidebar-section">
-          <h2 class="section-label">Current User</h2>
-          <div id="currentUserLabel" class="current-user"></div>
-          <div id="connectionStatus" class="connection-status disconnected">Disconnected</div>
+      <aside class="app-rail" aria-label="Primary navigation">
+        <div class="rail-brand" aria-label="ChatService">C</div>
+        <nav class="rail-navigation" aria-label="Chat sections">
+          <button class="rail-nav-item active" type="button" data-sidebar-target="recentSection" title="Conversations" aria-label="Conversations" aria-pressed="true">聊</button>
+          <button class="rail-nav-item" type="button" data-sidebar-target="friendsSection" title="Friends" aria-label="Friends" aria-pressed="false">友</button>
+          <button class="rail-nav-item" type="button" data-sidebar-target="roomsSection" title="Rooms" aria-label="Rooms" aria-pressed="false">群</button>
+        </nav>
+        <details id="sessionTools" class="session-tools account-menu">
+          <summary aria-label="Account and settings" title="Account and settings">
+            <span id="currentUserLabel" class="rail-avatar"></span>
+            <span id="connectionStatus" class="connection-status disconnected">Disconnected</span>
+          </summary>
+          <div class="account-popover">
+            <h2>Account security</h2>
+            <div class="session-actions">
+              <button id="refreshSessionsButton" class="secondary-button compact-button" type="button">Refresh sessions</button>
+              <button id="revokeOtherSessionsButton" class="secondary-button compact-button" type="button">Revoke others</button>
+            </div>
+            <div id="sessionsList" class="session-list" aria-live="polite"></div>
+            <form id="changePasswordForm" class="password-form">
+              <input id="oldPasswordInput" type="password" placeholder="Current password" autocomplete="current-password" minlength="8" maxlength="128">
+              <input id="newPasswordInput" type="password" placeholder="New password" autocomplete="new-password" minlength="8" maxlength="128">
+              <button id="changePasswordButton" class="secondary-button compact-button" type="submit">Change password</button>
+            </form>
+            <div id="sessionStatus" class="mini-status"></div>
+            <button id="logoutButton" class="secondary-button wide-button" type="button">Logout</button>
+          </div>
+        </details>
+      </aside>
+
+      <aside class="conversation-sidebar">
+        <header class="conversation-toolbar">
+          <div class="friend-search-row">
+            <input id="friendSearchInput" type="search" placeholder="寻找好友" aria-label="寻找好友">
+            <button id="friendSearchButton" class="secondary-button search-friend-button" type="button">寻找</button>
+          </div>
+          <details class="conversation-add-menu">
+            <summary aria-label="Conversation actions" title="Conversation actions">+</summary>
+            <div class="conversation-add-popover">
+              <button id="createRoomButton" class="menu-action" type="button">Create room</button>
+              <button id="joinRoomButton" class="menu-action" type="button">Join room</button>
+            </div>
+          </details>
+        </header>
+        <div id="friendSearchResults" class="friend-tools-list search-results"></div>
+
+        <section id="recentSection" class="conversation-section recent-section">
+          <h2 class="conversation-section-title">Chats</h2>
+          <div id="recentList" class="qt-list conversation-list" role="listbox" aria-label="Recent Conversations"></div>
         </section>
 
-        <section class="sidebar-section list-section online-section">
-          <h2 class="section-label">Online Users</h2>
-          <div id="usersList" class="qt-list" role="listbox" aria-label="Online Users"></div>
-          <button id="refreshUsersButton" class="secondary-button wide-button" type="button">Refresh Users</button>
+        <section id="friendsSection" class="conversation-section online-section" hidden>
+          <div class="conversation-section-heading">
+            <h2 class="conversation-section-title">Friends</h2>
+            <button id="refreshUsersButton" class="text-button" type="button">Refresh</button>
+          </div>
+          <div id="usersList" class="qt-list" role="listbox" aria-label="Friends"></div>
+          <details class="maintenance-tools">
+            <summary>Friend requests and blocked users</summary>
+            <h3 class="mini-label">Pending requests</h3>
+            <div id="friendRequestsList" class="friend-tools-list"></div>
+            <h3 class="mini-label">Blocked users</h3>
+            <div id="blockedUsersList" class="friend-tools-list"></div>
+          </details>
         </section>
 
-        <section class="sidebar-section list-section rooms-section">
-          <h2 class="section-label">Rooms</h2>
+        <section id="roomsSection" class="conversation-section rooms-section" hidden>
+          <div class="conversation-section-heading">
+            <h2 class="conversation-section-title">Rooms</h2>
+            <button id="leaveRoomButton" class="text-button" type="button">Leave</button>
+          </div>
           <div id="roomsList" class="qt-list" role="listbox" aria-label="Rooms"></div>
-          <button id="createRoomButton" class="secondary-button wide-button" type="button">Create Room</button>
-          <button id="joinRoomButton" class="secondary-button wide-button" type="button">Join Room</button>
-          <button id="leaveRoomButton" class="secondary-button wide-button" type="button">Leave Room</button>
-        </section>
-
-        <section class="sidebar-section list-section recent-section">
-          <h2 class="section-label">Recent Conversations</h2>
-          <div id="recentList" class="qt-list" role="listbox" aria-label="Recent Conversations"></div>
         </section>
       </aside>
 
       <main class="chat-panel">
-        <h1 id="chatTitle" class="chat-title">Select a user or room</h1>
+        <header class="chat-header">
+          <h1 id="chatTitle" class="chat-title">Select a user or room</h1>
+          <details class="history-search-menu">
+            <summary aria-label="Search this conversation" title="Search this conversation">&#128269;</summary>
+            <div class="history-search-popover">
+              <form id="historySearchForm" class="history-search-row">
+                <input id="historySearchInput" type="search" maxlength="200" placeholder="Search this conversation..." autocomplete="off" disabled>
+                <button id="historySearchButton" class="secondary-button" type="submit" disabled>Search</button>
+                <button id="historySearchMoreButton" class="secondary-button" type="button" hidden>More</button>
+              </form>
+              <section id="historySearchResults" class="history-search-results" aria-live="polite" hidden></section>
+            </div>
+          </details>
+        </header>
         <section id="messages" class="message-scroll" aria-live="polite"></section>
         <form id="messageForm" class="message-input-row">
+          <label class="attachment-button" for="fileInput" title="Choose a file" aria-label="Choose a file">&#128206;</label>
           <input id="messageInput" type="text" placeholder="Type a message..." autocomplete="off" disabled>
+          <input id="fileInput" class="file-input" type="file" disabled>
+          <button id="uploadButton" class="secondary-button send-file-button" type="button" disabled>Send file</button>
           <button id="sendButton" type="submit" disabled>Send</button>
         </form>
         <div id="actionStatus" class="status-pill action-status">Select a conversation.</div>
@@ -121,7 +196,9 @@
       </section>
     </div>
 
+    <script src="api/protocol.js"></script>
+    <script src="api/upload.js"></script>
     <script src="webrtc.js"></script>
-    <script src="app.js"></script>
+    <script src="app.js?v=20260716-ui3"></script>
   </body>
 </html>

@@ -22,7 +22,10 @@ class LoginWindow : public QWidget
 
  private slots:
   void onLoginClicked();
+  void onRegisterClicked();
   void onSocketConnected();
+  void onRegistrationSucceeded();
+  void onRegistrationFailed(const QString& message);
   void onLoginSucceeded(const QString& username);
   void onLoginFailed(const QString& message);
   void onConnectionError(const QString& message);
@@ -37,13 +40,19 @@ class LoginWindow : public QWidget
   QLineEdit* hostEdit_;
   QSpinBox* portSpinBox_;
   QLineEdit* usernameEdit_;
+  QLineEdit* displayNameEdit_;
+  QLineEdit* passwordEdit_;
   QPushButton* advancedButton_;
   QWidget* advancedPanel_;
   QPushButton* loginButton_;
+  QPushButton* registerButton_;
   QLabel* statusLabel_;
   ChatClient* client_;
   MainWindow* mainWindow_;
   QString pendingUsername_;
+  QString pendingPassword_;
+  bool pendingRegistration_;
+  bool connectionErrorShown_;
 };
 
 #endif  // CHAT_GUI_CLIENT_LOGINWINDOW_H

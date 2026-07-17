@@ -1,26 +1,6 @@
 'use strict';
 
-const SERVER_TYPES = {
-  OK: 'ok',
-  ERROR: 'error',
-  USERS: 'users',
-  PRIVATE: 'private',
-  ROOM: 'room',
-  HISTORY_PRIVATE: 'history_private_result',
-  HISTORY_ROOM: 'history_room_result',
-  GATEWAY_ERROR: 'gateway_error',
-  CALL_INVITE: 'call_invite',
-  CALL_ACCEPT: 'call_accept',
-  CALL_REJECT: 'call_reject',
-  CALL_BUSY: 'call_busy',
-  CALL_CANCEL: 'call_cancel',
-  CALL_HANGUP: 'call_hangup',
-  CALL_TIMEOUT: 'call_timeout',
-  CALL_ERROR: 'call_error',
-  WEBRTC_OFFER: 'webrtc_offer',
-  WEBRTC_ANSWER: 'webrtc_answer',
-  ICE_CANDIDATE: 'ice_candidate'
-};
+const { SERVER_TYPES } = window.ChatProtocol;
 
 const CALL_MESSAGE_TYPES = new Set([
   SERVER_TYPES.CALL_INVITE,
@@ -61,11 +41,32 @@ const state = {
   ws: null,
   username: '',
   pendingUsername: '',
+  pendingPassword: '',
+  pendingAuthMode: 'login',
+  token: '',
   loggedIn: false,
   current: null,
   users: new Set(),
+  friendPresence: new Map(),
+  friendRequests: [],
+  blockedUsers: [],
+  sessions: [],
   rooms: new Set(),
   conversations: new Map(),
+  pendingMessages: new Map(),
+  pendingUploads: new Map(),
+  replyTarget: null,
+  historySearch: {
+    conversationType: '',
+    conversationId: '',
+    query: '',
+    nextBeforeMessageId: 0,
+    hasMore: false,
+    loading: false,
+    results: []
+  },
+  reconnectTimer: null,
+  intentionalClose: false,
   pendingRoomAction: null,
   roomDialogMode: null,
   localMessageSequence: 0,
@@ -84,24 +85,48 @@ const elements = {
   mainView: document.getElementById('mainView'),
   loginForm: document.getElementById('loginForm'),
   usernameInput: document.getElementById('usernameInput'),
+  displayNameInput: document.getElementById('displayNameInput'),
+  passwordInput: document.getElementById('passwordInput'),
   gatewayUrl: document.getElementById('gatewayUrl'),
   advancedButton: document.getElementById('advancedButton'),
   advancedPanel: document.getElementById('advancedPanel'),
   loginButton: document.getElementById('loginButton'),
+  registerButton: document.getElementById('registerButton'),
   loginStatus: document.getElementById('loginStatus'),
   currentUserLabel: document.getElementById('currentUserLabel'),
   connectionStatus: document.getElementById('connectionStatus'),
+  logoutButton: document.getElementById('logoutButton'),
+  refreshSessionsButton: document.getElementById('refreshSessionsButton'),
+  revokeOtherSessionsButton: document.getElementById('revokeOtherSessionsButton'),
+  sessionsList: document.getElementById('sessionsList'),
+  changePasswordForm: document.getElementById('changePasswordForm'),
+  oldPasswordInput: document.getElementById('oldPasswordInput'),
+  newPasswordInput: document.getElementById('newPasswordInput'),
+  changePasswordButton: document.getElementById('changePasswordButton'),
+  sessionStatus: document.getElementById('sessionStatus'),
   usersList: document.getElementById('usersList'),
   refreshUsersButton: document.getElementById('refreshUsersButton'),
+  friendSearchInput: document.getElementById('friendSearchInput'),
+  friendSearchButton: document.getElementById('friendSearchButton'),
+  friendSearchResults: document.getElementById('friendSearchResults'),
+  friendRequestsList: document.getElementById('friendRequestsList'),
+  blockedUsersList: document.getElementById('blockedUsersList'),
   roomsList: document.getElementById('roomsList'),
   createRoomButton: document.getElementById('createRoomButton'),
   joinRoomButton: document.getElementById('joinRoomButton'),
   leaveRoomButton: document.getElementById('leaveRoomButton'),
   recentList: document.getElementById('recentList'),
   chatTitle: document.getElementById('chatTitle'),
+  historySearchForm: document.getElementById('historySearchForm'),
+  historySearchInput: document.getElementById('historySearchInput'),
+  historySearchButton: document.getElementById('historySearchButton'),
+  historySearchMoreButton: document.getElementById('historySearchMoreButton'),
+  historySearchResults: document.getElementById('historySearchResults'),
   messages: document.getElementById('messages'),
   messageForm: document.getElementById('messageForm'),
   messageInput: document.getElementById('messageInput'),
+  fileInput: document.getElementById('fileInput'),
+  uploadButton: document.getElementById('uploadButton'),
   sendButton: document.getElementById('sendButton'),
   actionStatus: document.getElementById('actionStatus'),
   roomDialog: document.getElementById('roomDialog'),
@@ -137,6 +162,33 @@ function defaultGatewayUrl() {
   return 'ws://localhost:9000';
 }
 
+function defaultUploadUrl() {
+  const gateway = new URL(elements.gatewayUrl.value || defaultGatewayUrl());
+  if ((window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+      gateway.host === window.location.host) {
+    return `${window.location.origin}/api/upload`;
+  }
+  gateway.protocol = gateway.protocol === 'wss:' ? 'https:' : 'http:';
+  gateway.pathname = '/api/upload';
+  gateway.search = '';
+  gateway.hash = '';
+  return gateway.toString();
+}
+
+function downloadGrantUrl(fileId) {
+  const gateway = new URL(elements.gatewayUrl.value || defaultGatewayUrl());
+  const pathname = `/api/files/${encodeURIComponent(fileId)}/download-url`;
+  if ((window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+      gateway.host === window.location.host) {
+    return `${window.location.origin}${pathname}`;
+  }
+  gateway.protocol = gateway.protocol === 'wss:' ? 'https:' : 'http:';
+  gateway.pathname = pathname;
+  gateway.search = '';
+  gateway.hash = '';
+  return gateway.toString();
+}
+
 function setLoginStatus(text, isError = false) {
   elements.loginStatus.textContent = text;
   elements.loginStatus.classList.toggle('error', isError);
@@ -152,10 +204,18 @@ function setActionStatus(text, isError = false) {
   elements.actionStatus.classList.toggle('error', isError);
 }
 
+function setSessionStatus(text, isError = false) {
+  elements.sessionStatus.textContent = text;
+  elements.sessionStatus.classList.toggle('error', isError);
+}
+
 function setLoginEnabled(enabled) {
   elements.loginButton.disabled = !enabled;
+  elements.registerButton.disabled = !enabled;
   elements.advancedButton.disabled = !enabled;
   elements.usernameInput.disabled = !enabled;
+  elements.displayNameInput.disabled = !enabled;
+  elements.passwordInput.disabled = !enabled;
   elements.gatewayUrl.disabled = !enabled;
 }
 
@@ -174,6 +234,31 @@ function conversationKey(type, id) {
 function nextLocalMessageKey() {
   state.localMessageSequence += 1;
   return `local:${state.localMessageSequence}`;
+}
+
+function generateClientMessageId() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return window.crypto.randomUUID();
+  }
+  return `${state.username}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function isTrue(value) {
+  return value === true || value === 'true';
+}
+
+function lifecycleFromWire(message) {
+  return {
+    clientMessageId: message.client_message_id || '',
+    replyToMessageId: Number(message.reply_to_message_id || 0),
+    replySender: message.reply_sender || '',
+    replyPreview: message.reply_preview || '',
+    replyRecalled: isTrue(message.reply_recalled),
+    recalledAt: Number(message.recalled_at || 0),
+    deliveredDeviceCount: Number(message.delivered_device_count || 0),
+    read: isTrue(message.read),
+    persistenceStatus: message.persistence_status || 'stored'
+  };
 }
 
 function getConversation(type, id) {
@@ -201,15 +286,61 @@ function conversationTitle(type, id) {
   return 'Select a user or room';
 }
 
-function recentLabel(conversation) {
-  const prefix = conversation.unreadCount > 0 ? `(${conversation.unreadCount}) ` : '';
-  return `${prefix}${conversation.type === CONVERSATION.PRIVATE ? `Private: ${conversation.id}` : `# ${conversation.id}`}`;
+function recentPreview(message) {
+  if (!message) {
+    return 'No messages yet';
+  }
+  if (message.recalledAt) {
+    return 'Message recalled';
+  }
+  if (message.file) {
+    return `[File] ${message.file.originalFilename || 'Attachment'}`;
+  }
+  return message.content || 'New message';
+}
+
+function appendRecentContent(item, conversation) {
+  const lastMessage = conversation.messages[conversation.messages.length - 1];
+  const avatar = document.createElement('span');
+  avatar.className = `conversation-avatar ${conversation.type}`;
+  avatar.textContent = conversation.type === CONVERSATION.ROOM
+    ? '#'
+    : conversation.id.slice(0, 1).toUpperCase();
+
+  const textContainer = document.createElement('span');
+  textContainer.className = 'conversation-copy';
+  const title = document.createElement('strong');
+  title.className = 'conversation-name';
+  title.textContent = conversation.id;
+  const preview = document.createElement('span');
+  preview.className = 'conversation-preview';
+  preview.textContent = recentPreview(lastMessage);
+  textContainer.append(title, preview);
+
+  const meta = document.createElement('span');
+  meta.className = 'conversation-meta';
+  const time = document.createElement('span');
+  time.className = 'conversation-time';
+  time.textContent = lastMessage ? formatTime(lastMessage.createdAt).slice(-5) : '';
+  meta.appendChild(time);
+  if (conversation.unreadCount > 0) {
+    const unread = document.createElement('span');
+    unread.className = 'unread-badge';
+    unread.textContent = conversation.unreadCount > 99
+      ? '99+'
+      : String(conversation.unreadCount);
+    unread.setAttribute('aria-label', `${conversation.unreadCount} unread messages`);
+    meta.appendChild(unread);
+  }
+
+  item.append(avatar, textContainer, meta);
 }
 
 function userItemText(username) {
   const conversation = state.conversations.get(conversationKey(CONVERSATION.PRIVATE, username));
   const prefix = conversation && conversation.unreadCount > 0 ? `(${conversation.unreadCount}) ` : '';
-  return `${prefix}@ ${username}`;
+  const online = state.friendPresence.get(username) === true;
+  return `${prefix}${online ? '●' : '○'} @ ${username}`;
 }
 
 function roomItemText(room) {
@@ -232,11 +363,110 @@ function setMainControls() {
   const canChat = state.loggedIn && state.current !== null;
   elements.messageInput.disabled = !canChat;
   elements.sendButton.disabled = !canChat;
+  elements.historySearchInput.disabled = !canChat;
+  elements.historySearchButton.disabled = !canChat || state.historySearch.loading;
+  elements.historySearchMoreButton.disabled = state.historySearch.loading;
+  const canUpload = canChat && state.current.type === CONVERSATION.PRIVATE;
+  elements.fileInput.disabled = !canUpload;
+  elements.uploadButton.disabled = !canUpload;
   elements.refreshUsersButton.disabled = !state.loggedIn;
+  elements.refreshSessionsButton.disabled = !state.loggedIn;
+  elements.revokeOtherSessionsButton.disabled = !state.loggedIn;
+  elements.changePasswordButton.disabled = !state.loggedIn;
   elements.createRoomButton.disabled = !state.loggedIn;
   elements.joinRoomButton.disabled = !state.loggedIn;
   elements.leaveRoomButton.disabled =
     !state.loggedIn || state.current === null || state.current.type !== CONVERSATION.ROOM;
+}
+
+function resetHistorySearch(clearInput = true) {
+  state.historySearch = {
+    conversationType: '',
+    conversationId: '',
+    query: '',
+    nextBeforeMessageId: 0,
+    hasMore: false,
+    loading: false,
+    results: []
+  };
+  if (clearInput) {
+    elements.historySearchInput.value = '';
+  }
+  elements.historySearchResults.innerHTML = '';
+  elements.historySearchResults.hidden = true;
+  elements.historySearchMoreButton.hidden = true;
+}
+
+function renderHistorySearchResults() {
+  elements.historySearchResults.innerHTML = '';
+  elements.historySearchResults.hidden = false;
+  if (state.historySearch.results.length === 0) {
+    elements.historySearchResults.textContent = 'No matching text messages.';
+  } else {
+    for (const message of state.historySearch.results) {
+      const item = document.createElement('div');
+      item.className = 'history-search-result';
+      item.textContent = `${message.sender || 'Unknown'} · ${formatTime(message.created_at)} · ${message.content || ''}`;
+      elements.historySearchResults.appendChild(item);
+    }
+  }
+  elements.historySearchMoreButton.hidden = !state.historySearch.hasMore;
+}
+
+function sendHistorySearch(beforeMessageId = 0) {
+  if (state.current === null || !state.historySearch.query ||
+      state.historySearch.loading) {
+    return;
+  }
+  const payload = {
+    conversation_type: state.current.type,
+    conversation_id: state.current.id,
+    query: state.historySearch.query,
+    limit: 20
+  };
+  if (beforeMessageId > 0) {
+    payload.before_message_id = beforeMessageId;
+  }
+  state.historySearch.loading = true;
+  setMainControls();
+  sendMessage('search_history', payload);
+  setActionStatus(beforeMessageId > 0
+    ? 'Loading more search results...'
+    : 'Searching conversation history...');
+}
+
+function searchCurrentHistory(event) {
+  event.preventDefault();
+  if (state.current === null) {
+    setActionStatus('Select a conversation before searching.');
+    return;
+  }
+  const query = elements.historySearchInput.value.trim();
+  if (!query) {
+    resetHistorySearch(false);
+    setActionStatus('Enter a search query.');
+    return;
+  }
+  state.historySearch = {
+    conversationType: state.current.type,
+    conversationId: state.current.id,
+    query,
+    nextBeforeMessageId: 0,
+    hasMore: false,
+    loading: false,
+    results: []
+  };
+  elements.historySearchResults.innerHTML = '';
+  elements.historySearchResults.hidden = true;
+  elements.historySearchMoreButton.hidden = true;
+  sendHistorySearch();
+}
+
+function loadMoreHistorySearch() {
+  if (!state.historySearch.loading && state.historySearch.hasMore &&
+      state.historySearch.nextBeforeMessageId > 0) {
+    sendHistorySearch(state.historySearch.nextBeforeMessageId);
+  }
 }
 
 function renderList(container, items, getText, type) {
@@ -262,6 +492,41 @@ function renderList(container, items, getText, type) {
     }
     item.addEventListener('click', () => selectConversation(type, value));
     container.appendChild(item);
+  }
+}
+
+function renderSessions() {
+  elements.sessionsList.innerHTML = '';
+  if (state.sessions.length === 0) {
+    elements.sessionsList.textContent = 'No active sessions.';
+    return;
+  }
+
+  for (const session of state.sessions) {
+    const row = document.createElement('div');
+    row.className = 'session-row';
+    const meta = document.createElement('div');
+    meta.className = 'session-meta';
+    const title = document.createElement('strong');
+    const suffix = String(session.session_id || '').slice(-8);
+    title.textContent = session.current ? `Current · ${suffix}` : `Session · ${suffix}`;
+    const activity = document.createElement('span');
+    activity.textContent = `Created ${formatTime(session.created_at)} · Seen ${formatTime(session.last_seen_at)}`;
+    meta.append(title, activity);
+
+    const revoke = document.createElement('button');
+    revoke.type = 'button';
+    revoke.className = 'secondary-button compact-button';
+    revoke.textContent = session.current ? 'Revoke' : 'Remove';
+    revoke.addEventListener('click', () => {
+      if (session.current && !window.confirm('Revoke this session and sign out?')) {
+        return;
+      }
+      setSessionStatus('Revoking session...');
+      sendMessage('revoke_session', { session_id: session.session_id });
+    });
+    row.append(meta, revoke);
+    elements.sessionsList.appendChild(row);
   }
 }
 
@@ -297,12 +562,107 @@ function renderUsers() {
     callButton.type = 'button';
     callButton.className = 'video-call-button';
     callButton.textContent = 'Video Call';
-    callButton.disabled = !state.loggedIn || callBusy || username === state.username;
-    callButton.title = callBusy ? 'Finish the current call first' : `Call ${username}`;
+    const online = state.friendPresence.get(username) === true;
+    callButton.disabled = !state.loggedIn || !online || callBusy || username === state.username;
+    callButton.title = !online
+      ? `${username} is offline`
+      : (callBusy ? 'Finish the current call first' : `Call ${username}`);
     callButton.addEventListener('click', () => startVideoCall(username));
 
-    row.append(chatButton, callButton);
+    const blockButton = document.createElement('button');
+    blockButton.type = 'button';
+    blockButton.className = 'block-user-button';
+    blockButton.textContent = 'Block';
+    blockButton.addEventListener('click', () => requestBlock(username));
+
+    row.append(chatButton, callButton, blockButton);
     elements.usersList.appendChild(row);
+  }
+}
+
+function renderFriendSearchResults(users = []) {
+  elements.friendSearchResults.innerHTML = '';
+  for (const user of users) {
+    const row = document.createElement('div');
+    row.className = 'friend-tool-row';
+    const label = document.createElement('span');
+    label.textContent = `${user.online ? '●' : '○'} ${user.display_name || user.username} (@${user.username})`;
+    const actions = document.createElement('div');
+    actions.className = 'friend-tool-actions';
+    const blockedByMe = state.blockedUsers.some(
+      (blocked) => blocked.username === user.username
+    );
+    const addButton = document.createElement('button');
+    addButton.type = 'button';
+    addButton.className = 'secondary-button compact-button';
+    addButton.textContent = user.is_friend ? 'Friends' : (blockedByMe ? 'Blocked' : 'Add');
+    addButton.disabled = Boolean(user.is_friend) || blockedByMe;
+    addButton.addEventListener('click', () => {
+      sendMessage('send_friend_request', { target: user.username });
+      addButton.disabled = true;
+      addButton.textContent = 'Sent';
+    });
+    const blockButton = document.createElement('button');
+    blockButton.type = 'button';
+    blockButton.className = 'block-user-button compact-button';
+    blockButton.textContent = blockedByMe ? 'Blocked' : 'Block';
+    blockButton.disabled = blockedByMe;
+    blockButton.addEventListener('click', () => requestBlock(user.username));
+    actions.append(addButton, blockButton);
+    row.append(label, actions);
+    elements.friendSearchResults.appendChild(row);
+  }
+}
+
+function renderBlockedUsers() {
+  elements.blockedUsersList.innerHTML = '';
+  for (const user of state.blockedUsers) {
+    const row = document.createElement('div');
+    row.className = 'friend-tool-row';
+    const label = document.createElement('span');
+    label.textContent = `${user.display_name || user.username} (@${user.username})`;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary-button compact-button';
+    button.textContent = 'Unblock';
+    button.addEventListener('click', () => {
+      sendMessage('unblock_user', { target: user.username });
+      button.disabled = true;
+    });
+    row.append(label, button);
+    elements.blockedUsersList.appendChild(row);
+  }
+}
+
+function requestBlock(username) {
+  if (!window.confirm(`Block ${username}? This also removes the friendship.`)) {
+    return;
+  }
+  setActionStatus(`Blocking ${username}...`);
+  sendMessage('block_user', { target: username });
+}
+
+function renderFriendRequests() {
+  elements.friendRequestsList.innerHTML = '';
+  for (const request of state.friendRequests) {
+    const row = document.createElement('div');
+    row.className = 'friend-tool-row';
+    const label = document.createElement('span');
+    label.textContent = request.from_display_name || request.from_username;
+    const actions = document.createElement('div');
+    actions.className = 'friend-request-actions';
+    for (const [action, text] of [['accept_friend_request', 'Accept'], ['reject_friend_request', 'Reject']]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'secondary-button compact-button';
+      button.textContent = text;
+      button.addEventListener('click', () => {
+        sendMessage(action, { request_id: request.request_id });
+      });
+      actions.appendChild(button);
+    }
+    row.append(label, actions);
+    elements.friendRequestsList.appendChild(row);
   }
 }
 
@@ -331,8 +691,8 @@ function renderRecent() {
   for (const conversation of conversations) {
     const item = document.createElement('button');
     item.type = 'button';
-    item.className = 'list-item';
-    item.textContent = recentLabel(conversation);
+    item.className = 'list-item conversation-item';
+    appendRecentContent(item, conversation);
     item.setAttribute('role', 'option');
     if (isActiveConversation(conversation.type, conversation.id)) {
       item.classList.add('active');
@@ -373,18 +733,131 @@ function appendBubble(message) {
   const sender = document.createElement('div');
   sender.className = 'message-sender';
   sender.textContent = message.sender || '';
+  bubble.appendChild(sender);
 
   const text = document.createElement('div');
   text.className = 'message-text';
-  text.textContent = message.content || '';
+  if (message.replyToMessageId) {
+    const reply = document.createElement('div');
+    reply.className = 'message-reply';
+    reply.textContent = message.replyRecalled
+      ? 'Original message was recalled'
+      : `${message.replySender || 'Message'}: ${message.replyPreview || '[Unavailable]'}`;
+    bubble.appendChild(reply);
+  }
+  if (message.recalledAt) {
+    text.classList.add('recalled');
+    text.textContent = 'This message was recalled';
+  } else if (message.file) {
+    if (message.file.url &&
+        Number(message.file.expiresAt) <= Math.floor(Date.now() / 1000)) {
+      message.file.url = '';
+      message.file.downloadState = 'expired';
+    }
+    if (message.file.url) {
+      const link = document.createElement('a');
+      link.href = message.file.url;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.download = message.file.originalFilename || '';
+      if (message.file.mimeType && message.file.mimeType.startsWith('image/')) {
+        const image = document.createElement('img');
+        image.className = 'message-image';
+        image.src = message.file.url;
+        image.alt = message.file.originalFilename || 'Shared image';
+        link.appendChild(image);
+      } else {
+        link.className = 'file-download';
+        link.textContent = `Download ${message.file.originalFilename || 'file'} (${formatFileSize(message.file.size)})`;
+      }
+      text.appendChild(link);
+    } else {
+      const accessButton = document.createElement('button');
+      accessButton.type = 'button';
+      accessButton.className = 'file-download';
+      accessButton.disabled = message.file.downloadState === 'loading';
+      accessButton.textContent = message.file.downloadState === 'error'
+        ? 'Retry file access'
+        : message.file.downloadState === 'expired'
+          ? 'Refresh file access'
+          : 'Authorizing file...';
+      accessButton.addEventListener('click', () => {
+        message.file.downloadState = 'idle';
+        ensureAuthorizedFileUrl(message.file);
+      });
+      text.appendChild(accessButton);
+      if (message.file.downloadState !== 'loading' &&
+          message.file.downloadState !== 'error' &&
+          message.file.downloadState !== 'expired') {
+        ensureAuthorizedFileUrl(message.file);
+      }
+    }
+  } else {
+    text.textContent = message.content || '';
+  }
 
   const time = document.createElement('div');
   time.className = 'message-time';
-  time.textContent = formatTime(message.createdAt);
+  let status = '';
+  if (message.kind === MESSAGE_KIND.MINE) {
+    status = message.read
+      ? ' · Read'
+      : message.deliveredDeviceCount > 0
+        ? ` · Delivered to ${message.deliveredDeviceCount} device(s)`
+        : message.persistenceStatus === 'stored'
+          ? ' · Stored'
+          : message.persistenceStatus === 'failed'
+            ? ' · Failed'
+          : ' · Sending';
+  }
+  time.textContent = `${formatTime(message.createdAt)}${status}`;
 
-  bubble.append(sender, text, time);
+  const actions = document.createElement('div');
+  actions.className = 'message-actions';
+  if (message.id && !message.recalledAt && !message.file) {
+    const replyButton = document.createElement('button');
+    replyButton.type = 'button';
+    replyButton.textContent = 'Reply';
+    replyButton.addEventListener('click', () => {
+      state.replyTarget = {
+        id: message.id,
+        sender: message.sender,
+        preview: message.content || '[Message]'
+      };
+      setActionStatus(`Replying to ${message.sender}: ${message.content || '[Message]'}`);
+      elements.messageInput.focus();
+    });
+    actions.appendChild(replyButton);
+  }
+  if (message.id && message.kind === MESSAGE_KIND.MINE &&
+      !message.recalledAt &&
+      Math.floor(Date.now() / 1000) <= Number(message.createdAt || 0) + 120) {
+    const recallButton = document.createElement('button');
+    recallButton.type = 'button';
+    recallButton.textContent = 'Recall';
+    recallButton.addEventListener('click', () => {
+      sendMessage('recall_message', { message_id: message.id });
+    });
+    actions.appendChild(recallButton);
+  }
+
+  bubble.append(text, time);
+  if (actions.childNodes.length > 0) {
+    bubble.appendChild(actions);
+  }
   row.appendChild(bubble);
   elements.messages.appendChild(row);
+}
+
+function formatFileSize(size) {
+  const bytes = Number(size || 0);
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function refreshAllLists() {
@@ -400,6 +873,22 @@ function addMessageToConversation(type, id, message, renderIfActive, markUnread)
     createdAt: message.createdAt || Math.floor(Date.now() / 1000),
     dedupeKey: message.dedupeKey || (message.id ? `db:${message.id}` : nextLocalMessageKey())
   };
+
+  if (stored.clientMessageId) {
+    const existing = conversation.messages.find(
+      (item) => item.clientMessageId === stored.clientMessageId
+    );
+    if (existing) {
+      conversation.messageKeys.delete(existing.dedupeKey);
+      Object.assign(existing, stored);
+      existing.dedupeKey = stored.id ? `db:${stored.id}` : existing.dedupeKey;
+      conversation.messageKeys.add(existing.dedupeKey);
+      if (isActiveConversation(type, id) && renderIfActive) {
+        renderMessages();
+      }
+      return false;
+    }
+  }
 
   if (conversation.messageKeys.has(stored.dedupeKey)) {
     return false;
@@ -464,6 +953,129 @@ function sendMessage(type, payload = {}) {
 
   state.ws.send(JSON.stringify({ type, ...payload }));
   return true;
+}
+
+function sendTrackedMessage(type, payload, meta) {
+  if (!sendMessage(type, payload)) {
+    return false;
+  }
+  state.pendingMessages.set(payload.client_message_id, { type, payload, meta });
+  return true;
+}
+
+function resendPendingMessages() {
+  for (const pending of state.pendingMessages.values()) {
+    sendMessage(pending.type, pending.payload);
+  }
+}
+
+function acknowledgeIncomingMessage(message, conversationType, conversationId) {
+  if (!message.id || message.from === state.username || message.sender === state.username) {
+    return;
+  }
+  sendMessage('message_delivered', { message_id: message.id });
+  if (isActiveConversation(conversationType, conversationId)) {
+    sendMessage('message_read', { message_id: message.id });
+  }
+}
+
+function markConversationRead(conversation) {
+  for (const message of conversation.messages) {
+    if (message.id && message.kind === MESSAGE_KIND.OTHER && !message.readSent) {
+      message.readSent = true;
+      sendMessage('message_read', { message_id: message.id });
+    }
+  }
+}
+
+function handleMessageAck(message) {
+  const clientMessageId = message.client_message_id || '';
+  const pending = state.pendingMessages.get(clientMessageId);
+  if (!pending) {
+    return;
+  }
+  state.pendingMessages.delete(clientMessageId);
+  const conversation = getConversation(pending.meta.conversationType,
+                                       pending.meta.conversationId);
+  const localKey = `client:${clientMessageId}`;
+  const stored = conversation.messages.find(
+    (item) => item.clientMessageId === clientMessageId
+  );
+  if (stored) {
+    conversation.messageKeys.delete(localKey);
+    stored.id = message.id;
+    stored.createdAt = message.created_at || stored.createdAt;
+    stored.dedupeKey = `db:${message.id}`;
+    Object.assign(stored, lifecycleFromWire(message));
+    conversation.messageKeys.add(stored.dedupeKey);
+  }
+
+  const upload = state.pendingUploads.get(message.file_id);
+  if (upload) {
+    state.pendingUploads.delete(message.file_id);
+    addMessageToConversation(CONVERSATION.PRIVATE, upload.target, {
+      id: message.id,
+      clientMessageId,
+      sender: `Me -> ${upload.target}`,
+      file: fileFromMessage(message),
+      createdAt: message.created_at,
+      kind: MESSAGE_KIND.MINE,
+      ...lifecycleFromWire(message)
+    }, true, false);
+  }
+  renderMessages();
+  setActionStatus(message.idempotent_replay === 'true'
+    ? 'Message retry confirmed without duplication.'
+    : 'Message stored.');
+}
+
+function handleMessageReceipt(message) {
+  for (const conversation of state.conversations.values()) {
+    const stored = conversation.messages.find(
+      (item) => String(item.id) === String(message.message_id)
+    );
+    if (stored) {
+      stored.deliveredDeviceCount = Number(message.delivered_device_count || 0);
+      stored.read = isTrue(message.read);
+    }
+  }
+  renderMessages();
+}
+
+function handleMessageRejected(message) {
+  const clientMessageId = message.client_message_id || '';
+  state.pendingMessages.delete(clientMessageId);
+  for (const conversation of state.conversations.values()) {
+    const stored = conversation.messages.find(
+      (item) => item.clientMessageId === clientMessageId
+    );
+    if (stored) {
+      stored.persistenceStatus = 'failed';
+    }
+  }
+  for (const [fileId, upload] of state.pendingUploads.entries()) {
+    if (upload.clientMessageId === clientMessageId) {
+      state.pendingUploads.delete(fileId);
+    }
+  }
+  renderMessages();
+}
+
+function handleMessageRecalled(message) {
+  for (const conversation of state.conversations.values()) {
+    for (const stored of conversation.messages) {
+      if (String(stored.id) === String(message.message_id)) {
+        stored.recalledAt = Number(message.recalled_at || 0);
+        stored.content = '';
+        stored.file = null;
+      }
+      if (String(stored.replyToMessageId) === String(message.message_id)) {
+        stored.replyRecalled = true;
+        stored.replyPreview = '';
+      }
+    }
+  }
+  renderMessages();
 }
 
 function hasCurrentCall() {
@@ -602,6 +1214,7 @@ function callReasonMessage(reason) {
     target_busy: 'User is busy',
     caller_busy: 'You are already busy',
     target_offline: 'User is offline',
+    friendship_required: 'Video calls are limited to accepted friends',
     peer_disconnected: 'The other user disconnected',
     media_unavailable: 'The other user could not access camera or microphone',
     timeout: 'Call timed out',
@@ -876,12 +1489,17 @@ function requestHistoryIfNeeded(conversation) {
 function selectConversation(type, id) {
   if (!id) {
     state.current = null;
+    resetHistorySearch();
     elements.chatTitle.textContent = 'Select a user or room';
     renderMessages();
     setActionStatus('Select a conversation.');
     return;
   }
 
+  if (!isActiveConversation(type, id)) {
+    state.replyTarget = null;
+    resetHistorySearch();
+  }
   const conversation = getConversation(type, id);
   conversation.unreadCount = 0;
   state.current = { type, id };
@@ -894,12 +1512,13 @@ function selectConversation(type, id) {
 
   refreshAllLists();
   requestHistoryIfNeeded(conversation);
+  markConversationRead(conversation);
   renderMessages();
   setActionStatus(conversationTitle(type, id));
   elements.messageInput.focus();
 }
 
-function connectAndLogin(username) {
+function connectAndLogin(username, password, mode = 'login', token = '') {
   const gateway = elements.gatewayUrl.value.trim();
   if (!gateway) {
     setLoginStatus('Gateway is required.', true);
@@ -907,6 +1526,8 @@ function connectAndLogin(username) {
   }
 
   state.pendingUsername = username;
+  state.pendingPassword = password;
+  state.pendingAuthMode = mode;
   setLoginEnabled(false);
   setLoginStatus('Connecting...');
 
@@ -918,8 +1539,23 @@ function connectAndLogin(username) {
   state.ws = new WebSocket(gateway);
 
   state.ws.addEventListener('open', () => {
-    setLoginStatus('Connected. Logging in...');
-    sendMessage('login', { username: state.pendingUsername });
+    if (state.pendingAuthMode === 'register') {
+      setLoginStatus('Connected. Registering...');
+      sendMessage('register', {
+        username: state.pendingUsername,
+        display_name: elements.displayNameInput.value.trim() || state.pendingUsername,
+        password: state.pendingPassword
+      });
+    } else if (state.pendingAuthMode === 'authenticate') {
+      setLoginStatus('Restoring session...');
+      sendMessage('authenticate', { token });
+    } else {
+      setLoginStatus('Connected. Logging in...');
+      sendMessage('login', {
+        username: state.pendingUsername,
+        password: state.pendingPassword
+      });
+    }
   });
 
   state.ws.addEventListener('message', (event) => {
@@ -937,6 +1573,8 @@ function connectAndLogin(username) {
     const wasLoggedIn = state.loggedIn;
     state.loggedIn = false;
     state.pendingUsername = '';
+    state.pendingPassword = '';
+    state.ws = null;
     if (hasCurrentCall()) {
       finishCall('Disconnected from server. The call was ended.', true);
     } else {
@@ -950,6 +1588,12 @@ function connectAndLogin(username) {
       setLoginStatus('Disconnected from server.', true);
     } else {
       appendSystemMessage('Disconnected from server.');
+      if (state.token && state.reconnectTimer === null) {
+        state.reconnectTimer = window.setTimeout(() => {
+          state.reconnectTimer = null;
+          connectAndLogin('', '', 'authenticate', state.token);
+        }, 1000);
+      }
     }
   });
 
@@ -962,16 +1606,40 @@ function handleLoginSubmit(event) {
   event.preventDefault();
 
   const username = elements.usernameInput.value.trim();
+  const password = elements.passwordInput.value;
   if (!username) {
     setLoginStatus('Username is required.', true);
     return;
   }
+  if (password.length < 8) {
+    setLoginStatus('Password must contain at least 8 characters.', true);
+    return;
+  }
 
-  connectAndLogin(username);
+  connectAndLogin(username, password, 'login');
 }
 
-function showMainWindow(username) {
+function handleRegisterClick() {
+  const username = elements.usernameInput.value.trim();
+  const password = elements.passwordInput.value;
+  if (!username || password.length < 8) {
+    setLoginStatus('Username and a password of at least 8 characters are required.', true);
+    return;
+  }
+  connectAndLogin(username, password, 'register');
+}
+
+function showMainWindow(username, token = '') {
+  if (state.reconnectTimer !== null) {
+    window.clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
   state.username = username;
+  if (token) {
+    state.token = token;
+    window.sessionStorage.setItem('chatservice_token', token);
+    window.sessionStorage.setItem('chatservice_gateway', elements.gatewayUrl.value.trim());
+  }
   state.loggedIn = true;
   state.pendingUsername = '';
   document.title = `Chat Client - ${username}`;
@@ -981,7 +1649,11 @@ function showMainWindow(username) {
   setConnectionStatus('Connected', 'connected');
   setActionStatus(`Connected as ${username}`);
   setMainControls();
-  sendMessage('users');
+  sendMessage('friends');
+  sendMessage('friend_requests');
+  sendMessage('blocked_users');
+  sendMessage('list_sessions');
+  resendPendingMessages();
 }
 
 function handleLoginOrMainError(message) {
@@ -1001,6 +1673,84 @@ function handleServerMessage(message) {
     return;
   }
 
+  if (type === SERVER_TYPES.REGISTER_RESULT) {
+    if (message.success !== 'true') {
+      handleLoginOrMainError(message.message || 'Registration failed');
+      return;
+    }
+    state.pendingAuthMode = 'login';
+    setLoginStatus('Registration succeeded. Logging in...');
+    sendMessage('login', {
+      username: state.pendingUsername,
+      password: state.pendingPassword
+    });
+    return;
+  }
+
+  if (type === SERVER_TYPES.LOGIN_RESULT) {
+    if (message.success !== 'true') {
+      handleLoginOrMainError(message.message || 'Login failed');
+      return;
+    }
+    showMainWindow(message.username, message.token || state.token);
+    return;
+  }
+
+  if (type === SERVER_TYPES.LOGOUT_RESULT) {
+    finishLogout();
+    return;
+  }
+
+  if (type === SERVER_TYPES.SESSIONS) {
+    state.sessions = Array.isArray(message.sessions) ? message.sessions : [];
+    renderSessions();
+    setSessionStatus(`${state.sessions.length} active session(s).`);
+    return;
+  }
+
+  if (type === SERVER_TYPES.REVOKE_SESSION_RESULT) {
+    if (message.success !== 'true') {
+      setSessionStatus(message.message || 'Could not revoke session.', true);
+      return;
+    }
+    setSessionStatus('Session revoked.');
+    const revoked = state.sessions.find(
+      (session) => session.session_id === message.session_id
+    );
+    if (!revoked || !revoked.current) {
+      sendMessage('list_sessions');
+    }
+    return;
+  }
+
+  if (type === SERVER_TYPES.REVOKE_OTHER_SESSIONS_RESULT) {
+    if (message.success !== 'true') {
+      setSessionStatus(message.message || 'Could not revoke other sessions.', true);
+      return;
+    }
+    setSessionStatus('Other sessions revoked.');
+    sendMessage('list_sessions');
+    return;
+  }
+
+  if (type === SERVER_TYPES.CHANGE_PASSWORD_RESULT) {
+    if (message.success !== 'true') {
+      setSessionStatus(message.message || 'Could not change password.', true);
+      return;
+    }
+    elements.oldPasswordInput.value = '';
+    elements.newPasswordInput.value = '';
+    setSessionStatus('Password changed; other sessions were revoked.');
+    sendMessage('list_sessions');
+    return;
+  }
+
+  if (type === SERVER_TYPES.SESSION_REVOKED) {
+    setSessionStatus('This session was revoked. Signing out...', true);
+    finishLogout('This session was revoked.');
+    return;
+  }
+
   if (type === SERVER_TYPES.OK) {
     handleOk(message);
     return;
@@ -1008,6 +1758,13 @@ function handleServerMessage(message) {
 
   if (type === SERVER_TYPES.ERROR || type === SERVER_TYPES.GATEWAY_ERROR) {
     const text = message.message || 'Unknown error';
+    if (message.action === 'message_rejected') {
+      handleMessageRejected(message);
+    }
+    if (state.historySearch.loading) {
+      state.historySearch.loading = false;
+      setMainControls();
+    }
     state.pendingRoomAction = null;
     handleLoginOrMainError(text);
     return;
@@ -1018,13 +1775,82 @@ function handleServerMessage(message) {
     return;
   }
 
+  if (type === SERVER_TYPES.FRIENDS) {
+    handleFriends(message.friends);
+    return;
+  }
+
+  if (type === SERVER_TYPES.FRIEND_REQUESTS) {
+    state.friendRequests = Array.isArray(message.requests) ? message.requests : [];
+    renderFriendRequests();
+    return;
+  }
+
+  if (type === SERVER_TYPES.FRIEND_REQUEST_RECEIVED) {
+    state.friendRequests.push(message);
+    renderFriendRequests();
+    setActionStatus(`Friend request from ${message.from_username}.`);
+    return;
+  }
+
+  if (type === SERVER_TYPES.FRIEND_REQUEST_RESULT) {
+    sendMessage('friends');
+    sendMessage('friend_requests');
+    setActionStatus(`Friend request ${message.action || 'updated'}.`);
+    return;
+  }
+
+  if (type === SERVER_TYPES.BLOCKED_USERS) {
+    state.blockedUsers = Array.isArray(message.users) ? message.users : [];
+    renderBlockedUsers();
+    return;
+  }
+
+  if (type === SERVER_TYPES.BLOCK_RESULT) {
+    sendMessage('friends');
+    sendMessage('friend_requests');
+    sendMessage('blocked_users');
+    setActionStatus(
+      message.action === 'unblocked'
+        ? `${message.target} unblocked. Friendship was not restored.`
+        : `${message.target} blocked.`
+    );
+    return;
+  }
+
+  if (type === SERVER_TYPES.SEARCH_USER_RESULT) {
+    renderFriendSearchResults(Array.isArray(message.users) ? message.users : []);
+    return;
+  }
+
+  if (type === SERVER_TYPES.FRIEND_ONLINE || type === SERVER_TYPES.FRIEND_OFFLINE) {
+    state.friendPresence.set(message.username, type === SERVER_TYPES.FRIEND_ONLINE);
+    renderUsers();
+    return;
+  }
+
   if (type === SERVER_TYPES.PRIVATE) {
     handlePrivateMessage(message);
     return;
   }
 
+  if (type === SERVER_TYPES.FILE_MESSAGE || type === SERVER_TYPES.IMAGE_MESSAGE) {
+    handleFileMessage(message);
+    return;
+  }
+
   if (type === SERVER_TYPES.ROOM) {
     handleRoomMessage(message);
+    return;
+  }
+
+  if (type === SERVER_TYPES.MESSAGE_RECEIPT) {
+    handleMessageReceipt(message);
+    return;
+  }
+
+  if (type === SERVER_TYPES.MESSAGE_RECALLED) {
+    handleMessageRecalled(message);
     return;
   }
 
@@ -1038,11 +1864,21 @@ function handleServerMessage(message) {
     return;
   }
 
+  if (type === SERVER_TYPES.HISTORY_SEARCH) {
+    handleHistorySearch(message);
+    return;
+  }
+
   appendErrorMessage(`Unknown server message type: ${type || '(missing)'}`);
 }
 
 function handleOk(message) {
   const text = message.message || '';
+
+  if (message.action === 'message_ack') {
+    handleMessageAck(message);
+    return;
+  }
 
   if (text === 'connected' && !state.loggedIn) {
     return;
@@ -1090,10 +1926,6 @@ function handleOk(message) {
     return;
   }
 
-  if (text === 'private message sent' || text === 'private message saved') {
-    return;
-  }
-
   if (text) {
     appendSystemMessage(text);
   }
@@ -1110,20 +1942,137 @@ function handleUsers(usersText) {
   setActionStatus('Online users refreshed.');
 }
 
+function handleFriends(friends) {
+  state.users.clear();
+  state.friendPresence.clear();
+  for (const friend of Array.isArray(friends) ? friends : []) {
+    if (!friend.username) {
+      continue;
+    }
+    state.users.add(friend.username);
+    state.friendPresence.set(friend.username, Boolean(friend.online));
+  }
+  refreshAllLists();
+  setActionStatus('Friend list refreshed.');
+}
+
 function handlePrivateMessage(message) {
   const from = message.from || '';
   if (!from) {
     return;
   }
 
-  state.users.add(from);
-  addMessageToConversation(CONVERSATION.PRIVATE, from, {
+  const mine = from === state.username;
+  const peer = mine ? message.target : from;
+  if (!peer) {
+    return;
+  }
+  state.users.add(peer);
+  addMessageToConversation(CONVERSATION.PRIVATE, peer, {
     id: message.id,
-    sender: from,
+    sender: mine ? `Me -> ${peer}` : from,
     content: message.message || '',
     createdAt: message.created_at,
-    kind: MESSAGE_KIND.OTHER
-  }, true, true);
+    kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+    ...lifecycleFromWire(message)
+  }, true, !mine);
+  acknowledgeIncomingMessage(message, CONVERSATION.PRIVATE, peer);
+}
+
+function fileFromMessage(message) {
+  if (!message.file_id) {
+    return null;
+  }
+  return {
+    fileId: message.file_id,
+    originalFilename: message.original_filename || 'file',
+    mimeType: message.mime_type || 'application/octet-stream',
+    size: message.size || 0,
+    url: '',
+    checksum: message.checksum || '',
+    expiresAt: 0,
+    downloadState: 'idle',
+    expiryTimer: null
+  };
+}
+
+function resolveFileUrl(url) {
+  if (!url || !url.startsWith('/')) {
+    return url;
+  }
+  const gateway = new URL(elements.gatewayUrl.value || defaultGatewayUrl());
+  if (gateway.host === window.location.host) {
+    return url;
+  }
+  gateway.protocol = gateway.protocol === 'wss:' ? 'https:' : 'http:';
+  gateway.pathname = url;
+  gateway.search = '';
+  gateway.hash = '';
+  return gateway.toString();
+}
+
+async function ensureAuthorizedFileUrl(file) {
+  if (!state.loggedIn || !state.token || !file || !file.fileId ||
+      file.downloadState === 'loading') {
+    return;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (file.url && Number(file.expiresAt) > now) {
+    return;
+  }
+  file.url = '';
+  file.downloadState = 'loading';
+  try {
+    const grant = await window.ChatUpload.requestDownloadUrl({
+      endpoint: downloadGrantUrl(file.fileId),
+      token: state.token
+    });
+    if (grant.file_id !== file.fileId || !grant.url) {
+      throw new Error('Invalid file access response');
+    }
+    const expiresAt = Number(grant.expires_at || 0);
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= now) {
+      throw new Error('Invalid file access expiration');
+    }
+    file.url = resolveFileUrl(grant.url);
+    file.expiresAt = expiresAt;
+    file.downloadState = 'ready';
+    if (file.expiryTimer !== null) {
+      clearTimeout(file.expiryTimer);
+    }
+    const delayMs = Math.max(0, (file.expiresAt - now) * 1000);
+    file.expiryTimer = setTimeout(() => {
+      file.url = '';
+      file.downloadState = 'expired';
+      file.expiryTimer = null;
+      renderMessages();
+    }, delayMs);
+  } catch (error) {
+    file.downloadState = 'error';
+    file.downloadError = error.message;
+  }
+  renderMessages();
+}
+
+function handleFileMessage(message) {
+  const from = message.from || '';
+  if (!from) {
+    return;
+  }
+  const mine = from === state.username;
+  const peer = mine ? message.target : from;
+  if (!peer) {
+    return;
+  }
+  addMessageToConversation(CONVERSATION.PRIVATE, peer, {
+    id: message.id,
+    sender: mine ? `Me -> ${peer}` : from,
+    file: fileFromMessage(message),
+    createdAt: message.created_at,
+    kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+    ...lifecycleFromWire(message)
+  }, true, !mine);
+  acknowledgeIncomingMessage(message, CONVERSATION.PRIVATE, peer);
 }
 
 function handleRoomMessage(message) {
@@ -1133,18 +2082,17 @@ function handleRoomMessage(message) {
     return;
   }
 
-  if (from === state.username) {
-    return;
-  }
-
+  const mine = from === state.username;
   state.rooms.add(room);
   addMessageToConversation(CONVERSATION.ROOM, room, {
     id: message.id,
-    sender: from,
+    sender: mine ? 'Me' : from,
     content: message.message || '',
     createdAt: message.created_at,
-    kind: MESSAGE_KIND.OTHER
-  }, true, true);
+    kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+    ...lifecycleFromWire(message)
+  }, true, !mine);
+  acknowledgeIncomingMessage(message, CONVERSATION.ROOM, room);
 }
 
 function handlePrivateHistory(message) {
@@ -1158,7 +2106,9 @@ function handlePrivateHistory(message) {
   for (const item of message.messages) {
     const sender = item.sender || '';
     const content = item.content || '';
-    if (!sender || !content) {
+    const file = fileFromMessage(item);
+    const lifecycle = lifecycleFromWire(item);
+    if (!sender || (!content && !file && !lifecycle.recalledAt)) {
       continue;
     }
     const mine = sender === state.username;
@@ -1166,10 +2116,15 @@ function handlePrivateHistory(message) {
       id: item.id,
       sender: mine ? 'Me' : sender,
       content,
+      file,
       createdAt: item.created_at,
-      kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER
+      kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+      ...lifecycle
     }, false, false)) {
       added += 1;
+    }
+    if (!mine) {
+      acknowledgeIncomingMessage(item, CONVERSATION.PRIVATE, peer);
     }
   }
 
@@ -1191,7 +2146,8 @@ function handleRoomHistory(message) {
   for (const item of message.messages) {
     const sender = item.sender || '';
     const content = item.content || '';
-    if (!sender || !content) {
+    const lifecycle = lifecycleFromWire(item);
+    if (!sender || (!content && !lifecycle.recalledAt)) {
       continue;
     }
     const mine = sender === state.username;
@@ -1200,9 +2156,13 @@ function handleRoomHistory(message) {
       sender: mine ? 'Me' : sender,
       content,
       createdAt: item.created_at,
-      kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER
+      kind: mine ? MESSAGE_KIND.MINE : MESSAGE_KIND.OTHER,
+      ...lifecycle
     }, false, false)) {
       added += 1;
+    }
+    if (!mine) {
+      acknowledgeIncomingMessage(item, CONVERSATION.ROOM, room);
     }
   }
 
@@ -1210,6 +2170,36 @@ function handleRoomHistory(message) {
     renderMessages();
   }
   setActionStatus(`Loaded ${added} room history message(s).`);
+}
+
+function handleHistorySearch(message) {
+  if (!Array.isArray(message.messages) ||
+      message.conversation_type !== state.historySearch.conversationType ||
+      message.conversation_id !== state.historySearch.conversationId ||
+      message.query !== state.historySearch.query) {
+    appendErrorMessage('Invalid history search response');
+    return;
+  }
+
+  const knownIds = new Set(
+    state.historySearch.results.map((item) => String(item.id || ''))
+  );
+  for (const item of message.messages) {
+    const id = String(item.id || '');
+    if (id && !knownIds.has(id)) {
+      state.historySearch.results.push(item);
+      knownIds.add(id);
+    }
+  }
+  state.historySearch.hasMore = isTrue(message.has_more);
+  state.historySearch.nextBeforeMessageId =
+    Number(message.next_before_message_id || 0);
+  state.historySearch.loading = false;
+  setMainControls();
+  renderHistorySearchResults();
+  setActionStatus(
+    `Found ${state.historySearch.results.length} matching text message(s).`
+  );
 }
 
 function sendCurrentMessage(event) {
@@ -1228,31 +2218,208 @@ function sendCurrentMessage(event) {
 
   if (state.current.type === CONVERSATION.PRIVATE) {
     const target = state.current.id;
-    if (!sendMessage('private', { target, message: text })) {
+    const clientMessageId = generateClientMessageId();
+    const payload = {
+      target,
+      message: text,
+      client_message_id: clientMessageId
+    };
+    if (state.replyTarget) {
+      payload.reply_to_message_id = state.replyTarget.id;
+    }
+    if (!sendTrackedMessage('private', payload, {
+      conversationType: CONVERSATION.PRIVATE,
+      conversationId: target
+    })) {
       return;
     }
     addMessageToConversation(CONVERSATION.PRIVATE, target, {
+      clientMessageId,
+      dedupeKey: `client:${clientMessageId}`,
       sender: `Me -> ${target}`,
       content: text,
       createdAt: Math.floor(Date.now() / 1000),
-      kind: MESSAGE_KIND.MINE
+      kind: MESSAGE_KIND.MINE,
+      persistenceStatus: 'pending',
+      replyToMessageId: state.replyTarget ? state.replyTarget.id : 0,
+      replySender: state.replyTarget ? state.replyTarget.sender : '',
+      replyPreview: state.replyTarget ? state.replyTarget.preview : ''
     }, true, false);
   } else if (state.current.type === CONVERSATION.ROOM) {
     const room = state.current.id;
-    if (!sendMessage('room_msg', { room, message: text })) {
+    const clientMessageId = generateClientMessageId();
+    const payload = {
+      room,
+      message: text,
+      client_message_id: clientMessageId
+    };
+    if (state.replyTarget) {
+      payload.reply_to_message_id = state.replyTarget.id;
+    }
+    if (!sendTrackedMessage('room_msg', payload, {
+      conversationType: CONVERSATION.ROOM,
+      conversationId: room
+    })) {
       return;
     }
     addMessageToConversation(CONVERSATION.ROOM, room, {
+      clientMessageId,
+      dedupeKey: `client:${clientMessageId}`,
       sender: 'Me',
       content: text,
       createdAt: Math.floor(Date.now() / 1000),
-      kind: MESSAGE_KIND.MINE
+      kind: MESSAGE_KIND.MINE,
+      persistenceStatus: 'pending',
+      replyToMessageId: state.replyTarget ? state.replyTarget.id : 0,
+      replySender: state.replyTarget ? state.replyTarget.sender : '',
+      replyPreview: state.replyTarget ? state.replyTarget.preview : ''
     }, true, false);
   }
 
+  state.replyTarget = null;
   elements.messageInput.value = '';
   elements.messageInput.focus();
   setActionStatus('Message sent.');
+}
+
+async function uploadCurrentFile() {
+  if (!state.loggedIn || !state.token ||
+      state.current === null ||
+      state.current.type !== CONVERSATION.PRIVATE) {
+    setActionStatus('Select a friend before sending a file.', true);
+    return;
+  }
+  const file = elements.fileInput.files[0];
+  if (!file) {
+    setActionStatus('Choose a file first.', true);
+    return;
+  }
+
+  elements.uploadButton.disabled = true;
+  try {
+    const metadata = await window.ChatUpload.uploadFile({
+      endpoint: defaultUploadUrl(),
+      file,
+      token: state.token,
+      onProgress: (percent) => setActionStatus(`Uploading ${percent}%...`)
+    });
+    const target = state.current.id;
+    const type = String(metadata.mime_type || '').startsWith('image/')
+      ? 'image_message'
+      : 'file_message';
+    const clientMessageId = generateClientMessageId();
+    state.pendingUploads.set(metadata.file_id, {
+      target,
+      metadata,
+      clientMessageId
+    });
+    const payload = {
+      target,
+      file_id: metadata.file_id,
+      client_message_id: clientMessageId
+    };
+    if (!sendTrackedMessage(type, payload, {
+      conversationType: CONVERSATION.PRIVATE,
+      conversationId: target
+    })) {
+      state.pendingUploads.delete(metadata.file_id);
+      return;
+    }
+    elements.fileInput.value = '';
+    setActionStatus('File uploaded. Waiting for message confirmation...');
+  } catch (error) {
+    setActionStatus(error.message, true);
+  } finally {
+    setMainControls();
+  }
+}
+
+function finishLogout(message = 'Logged out.') {
+  for (const conversation of state.conversations.values()) {
+    for (const item of conversation.messages) {
+      if (item.file && item.file.expiryTimer !== null) {
+        clearTimeout(item.file.expiryTimer);
+      }
+    }
+  }
+  state.loggedIn = false;
+  state.username = '';
+  state.token = '';
+  state.current = null;
+  state.users.clear();
+  state.friendPresence.clear();
+  state.friendRequests = [];
+  state.blockedUsers = [];
+  renderBlockedUsers();
+  state.sessions = [];
+  state.pendingMessages.clear();
+  state.pendingUploads.clear();
+  state.replyTarget = null;
+  resetHistorySearch();
+  if (state.reconnectTimer !== null) {
+    window.clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+  state.rooms.clear();
+  state.conversations.clear();
+  state.localMessageSequence = 0;
+  renderSessions();
+  renderMessages();
+  elements.oldPasswordInput.value = '';
+  elements.newPasswordInput.value = '';
+  setSessionStatus('');
+  window.sessionStorage.removeItem('chatservice_token');
+  if (state.ws) {
+    state.ws.close(1000, 'Logged out');
+    state.ws = null;
+  }
+  elements.mainView.hidden = true;
+  elements.loginView.hidden = false;
+  setLoginEnabled(true);
+  setLoginStatus(message);
+  setConnectionStatus('Disconnected', 'disconnected');
+}
+
+function logoutCurrentUser() {
+  if (isSocketOpen()) {
+    sendMessage('logout');
+  } else {
+    finishLogout();
+  }
+}
+
+function refreshSessions() {
+  setSessionStatus('Refreshing sessions...');
+  sendMessage('list_sessions');
+}
+
+function revokeOtherSessions() {
+  setSessionStatus('Revoking other sessions...');
+  sendMessage('revoke_other_sessions');
+}
+
+function changePassword(event) {
+  event.preventDefault();
+  const oldPassword = elements.oldPasswordInput.value;
+  const newPassword = elements.newPasswordInput.value;
+  if (oldPassword.length < 8 || newPassword.length < 8) {
+    setSessionStatus('Both passwords must contain at least 8 characters.', true);
+    return;
+  }
+  setSessionStatus('Changing password...');
+  sendMessage('change_password', {
+    old_password: oldPassword,
+    new_password: newPassword
+  });
+}
+
+function searchFriends() {
+  const query = elements.friendSearchInput.value.trim();
+  if (!query) {
+    renderFriendSearchResults([]);
+    return;
+  }
+  sendMessage('search_user', { query });
 }
 
 function openRoomDialog(mode) {
@@ -1308,17 +2475,34 @@ function toggleAdvancedSettings() {
   elements.advancedButton.setAttribute('aria-expanded', String(expanded));
 }
 
-elements.gatewayUrl.value = defaultGatewayUrl();
+elements.gatewayUrl.value =
+  window.sessionStorage.getItem('chatservice_gateway') || defaultGatewayUrl();
 elements.loginForm.addEventListener('submit', handleLoginSubmit);
+elements.registerButton.addEventListener('click', handleRegisterClick);
 elements.advancedButton.addEventListener('click', toggleAdvancedSettings);
+elements.logoutButton.addEventListener('click', logoutCurrentUser);
+elements.refreshSessionsButton.addEventListener('click', refreshSessions);
+elements.revokeOtherSessionsButton.addEventListener('click', revokeOtherSessions);
+elements.changePasswordForm.addEventListener('submit', changePassword);
 elements.refreshUsersButton.addEventListener('click', () => {
-  setActionStatus('Refreshing online users...');
-  sendMessage('users');
+  setActionStatus('Refreshing friends...');
+  sendMessage('friends');
+  sendMessage('friend_requests');
+});
+elements.friendSearchButton.addEventListener('click', searchFriends);
+elements.friendSearchInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    searchFriends();
+  }
 });
 elements.createRoomButton.addEventListener('click', () => openRoomDialog('create'));
 elements.joinRoomButton.addEventListener('click', () => openRoomDialog('join'));
 elements.leaveRoomButton.addEventListener('click', leaveCurrentRoom);
 elements.messageForm.addEventListener('submit', sendCurrentMessage);
+elements.historySearchForm.addEventListener('submit', searchCurrentHistory);
+elements.historySearchMoreButton.addEventListener('click', loadMoreHistorySearch);
+elements.uploadButton.addEventListener('click', uploadCurrentFile);
 elements.roomDialogForm.addEventListener('submit', submitRoomDialog);
 elements.roomDialogCancel.addEventListener('click', closeRoomDialog);
 elements.roomDialog.addEventListener('click', (event) => {
@@ -1346,6 +2530,20 @@ elements.cameraCallButton.addEventListener('click', () => {
   elements.cameraCallButton.textContent = enabled ? 'Turn camera off' : 'Turn camera on';
 });
 
+for (const navigationButton of document.querySelectorAll('[data-sidebar-target]')) {
+  navigationButton.addEventListener('click', () => {
+    const targetId = navigationButton.dataset.sidebarTarget;
+    for (const section of document.querySelectorAll('.conversation-section')) {
+      section.hidden = section.id !== targetId;
+    }
+    for (const button of document.querySelectorAll('[data-sidebar-target]')) {
+      const active = button === navigationButton;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  });
+}
+
 window.addEventListener('beforeunload', () => {
   if (!hasCurrentCall() || !isSocketOpen()) {
     cleanupWebRtc();
@@ -1368,3 +2566,9 @@ renderUsers();
 renderRooms();
 renderRecent();
 renderMessages();
+
+const savedToken = window.sessionStorage.getItem('chatservice_token');
+if (savedToken) {
+  state.token = savedToken;
+  connectAndLogin('', '', 'authenticate', savedToken);
+}

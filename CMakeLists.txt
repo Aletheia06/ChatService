@@ -6,7 +6,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   message(FATAL_ERROR "This muduo tree is Linux-oriented. Build this project on Linux or WSL.")
 endif()
 
-set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -14,6 +14,7 @@ option(MUDUO_BUILD_EXAMPLES "Build muduo examples" OFF)
 option(CHATSERVICE_BUILD_TESTS "Build ChatService tests" ON)
 
 find_package(SQLite3 REQUIRED)
+find_package(OpenSSL REQUIRED)
 find_package(Boost REQUIRED)
 include_directories(SYSTEM ${Boost_INCLUDE_DIRS})
 
@@ -28,17 +29,30 @@ target_include_directories(chat_common PUBLIC
   ${PROJECT_SOURCE_DIR}/muduo
 )
 
+add_library(chat_storage
+  server/ChatStorage.cc
+  server/security/PasswordHasher.cc
+  server/services/AuthService.cc
+  server/services/FriendService.cc
+)
+target_include_directories(chat_storage PUBLIC
+  ${PROJECT_SOURCE_DIR}
+)
+target_link_libraries(chat_storage PUBLIC
+  chat_common
+  SQLite::SQLite3
+  OpenSSL::Crypto
+)
+
 add_executable(chat_server
   server/CallManager.cc
   server/ChatServer.cc
   server/ChatSession.cc
-  server/ChatStorage.cc
-  server/RoomManager.cc
   server/ServerMetrics.cc
   server/UserManager.cc
   server/main.cc
 )
-target_link_libraries(chat_server PRIVATE chat_common muduo_net SQLite::SQLite3)
+target_link_libraries(chat_server PRIVATE chat_common chat_storage muduo_net)
 
 add_executable(chat_client
   client/ChatClient.cc

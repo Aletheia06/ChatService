@@ -4,11 +4,13 @@ This directory contains a headless Python 3 benchmark for the C++ chat server. I
 
 The benchmark uses the exact server request fields:
 
-- Login: `{"type":"login","username":"..."}`
-- Private message: `{"type":"private","target":"...","message":"..."}`
+- Register: `{"type":"register","username":"...","display_name":"...","password":"..."}`
+- Login: `{"type":"login","username":"...","password":"..."}`
+- Friend setup: `send_friend_request` followed by `accept_friend_request`
+- Private message: `{"type":"private","target":"...","message":"...","client_message_id":"..."}`
 - Create room: `{"type":"create_room","room":"..."}`
 - Join room: `{"type":"join","room":"..."}`
-- Room message: `{"type":"room_msg","room":"...","message":"..."}`
+- Room message: `{"type":"room_msg","room":"...","message":"...","client_message_id":"..."}`
 
 Every test message embeds a run id, message id, monotonic send timestamp, sender sequence, sender, and destination in the message body. The server relays that body unchanged, allowing the client to measure end-to-end latency, delivery loss, duplicates, incorrect routing, and per-sender ordering.
 
@@ -31,7 +33,11 @@ cmake --build build -j
 
 If an existing build directory is current, start its `bin/chat_server` instead.
 
-Use a dedicated benchmark database. Private and room messages are stored in SQLite, so a long benchmark can create a large database and storage I/O may become the limiting factor. Stop the server before deleting the test database and its `-wal`/`-shm` files.
+Use a dedicated benchmark database. The tool creates password accounts,
+friendships, private messages, and room messages in SQLite, so a long benchmark
+can create a large database and storage I/O may become the limiting factor.
+Never point it at production. Stop the server before deleting the test database
+and its `-wal`/`-shm` files.
 
 The server currently logs periodic metrics such as online users, handled requests per second, average request latency, total messages, total connections, and closed connections. The Python benchmark adds end-to-end latency, delivery correctness, and optional CPU/RSS sampling.
 
@@ -58,12 +64,20 @@ python .\stress-test\stress_test.py --host 127.0.0.1 --port 8888 --users 100 --r
 
 Supported modes:
 
-- `connect_only`: connect and log in, then hold the connections open.
-- `private`: every active user sends to another randomly selected live user.
+- `connect_only`: register, log in, then hold the connections open.
+- `private`: users are paired as accepted friends during setup, then each
+  active user sends to its assigned live peer. An odd final user is paired with
+  the first user; a one-user private run has no valid sender.
 - `room`: all active users join one of the requested rooms and send room messages.
 - `mixed`: approximately 40% room senders, 40% private senders, and 20% idle users.
 
 `--message-rate` is per sending user. In room mode, one sent message produces one delivery for every live member of that room. For example, 1,000 users split across 10 rooms at 1 message/second requests roughly 100,000 room deliveries/second, not 1,000.
+
+Registration, PBKDF2 login, friendship creation, and room setup finish before
+the timed message phase. They still contribute to connection/setup failures and
+overall wall-clock time. Use `--connect-concurrency` and
+`--operation-timeout` to match a low-resource test server; this is not an
+authentication-rate-limit bypass.
 
 Useful reliability and scaling options:
 

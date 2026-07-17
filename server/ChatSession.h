@@ -25,14 +25,17 @@ class ChatSession : public std::enable_shared_from_this<ChatSession>
 
   const muduo::net::TcpConnectionPtr& connection() const;
   std::string username() const;
-  void setUsername(const std::string& username);
-  void clearUsername();
+  std::string sessionToken() const;
+  void setAuthenticated(const std::string& username,
+                        const std::string& sessionToken);
+  void clearAuthentication();
 
  private:
   ChatServer* server_;
   muduo::net::TcpConnectionPtr connection_;
   mutable muduo::MutexLock mutex_;
   std::string username_ GUARDED_BY(mutex_);
+  std::string sessionToken_ GUARDED_BY(mutex_);
 };
 
 typedef std::shared_ptr<ChatSession> ChatSessionPtr;

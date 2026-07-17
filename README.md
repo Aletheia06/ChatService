@@ -2,18 +2,125 @@
 
 **Language:** [English](README.md) | [中文](README.zh-CN.md)
 
-Stage 2 is a muduo-based TCP chat system optimized for higher concurrency. It keeps the Stage 1 user, private-message, and room features, then adds a muduo worker thread pool, multiple `EventLoop` instances, lower-lock routing, asynchronous logging, and periodic performance statistics.
+ChatService is a muduo-based TCP chat platform with password accounts,
+persistent friends, friend-scoped presence, SQLite history, HTTP file uploads,
+Qt and browser clients, and one-to-one WebRTC signaling.
 
 The server and client speak a simple line-delimited JSON protocol: each TCP message is one JSON object followed by `\n`.
+
+## Local/Test Upgrade Status
+
+This upgrade is prepared and verified locally; it has **not** been deployed to
+any confirmed cloud target.
+
+- Passwords use PBKDF2-HMAC-SHA256 through OpenSSL with a random 16-byte salt
+  and 210,000 iterations.
+- Session tokens are random 256-bit values; only SHA-256 digests are persisted.
+- Migration 001 adds `users`, `sessions`, `friendships`, `friend_requests`,
+  `rooms`, `room_members`, `files`, and migration metadata. Existing
+  `messages` records are preserved.
+- Private chat, private history, files, and video calls require an accepted
+  friendship. Presence updates go only to friends.
+- Files use HTTP `POST /api/upload`; WebSocket/TCP carries metadata only.
+- Existing WebRTC media behavior remains unchanged.
+- Qt supports registration/password login and existing text chat. Friend
+  management and file sending are web-first in this pass.
+
+The canonical message list is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+### Mandatory Database Backup
+
+Before starting a migrated server against any existing database:
+
+```powershell
+.\tools\backup_database.ps1 -Database .\chat_history.sqlite3
+```
+
+The script uses SQLite's online backup API, copies available WAL/SHM sidecars,
+runs `PRAGMA integrity_check`, and prints SHA-256 hashes. The `.backup` output
+is the canonical restore input; the raw database and sidecars are diagnostic
+evidence, not a guaranteed point-in-time restore set. Backups are written
+under the ignored `backups/` directory and include `manifest.json` plus a
+detached `manifest.sha256`. That checksum detects accidental mismatch but is
+not a cryptographic signature. `-OutputRoot` accepts either a relative or
+absolute path. Retain the canonical backup outside Git for rollback.
+
+### Local Build And Test
+
+```sh
+sudo apt install cmake build-essential libboost-dev libsqlite3-dev libssl-dev
+cmake -S . -B build -DCHATSERVICE_BUILD_TESTS=ON
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+
+cd ws-gateway
+npm install
+npm run check
+npm test
+```
+
+The same bounded build/test surface runs on every push and pull request through
+`.github/workflows/ci.yml`: C++ plus CTest, the Qt client build, and gateway
+checks/tests. CI never deploys, opens SSH connections, or runs pressure tests.
+Runtime variables and fail-closed rules are summarized in
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
+With an isolated server and gateway already running, exercise the mandatory
+HTTP path explicitly rather than relying on the optional TCP-only fallback:
+
+```sh
+CHAT_TEST_UPLOAD_BASE=http://127.0.0.1:9000 \
+  node tests/e2e_http_upload_test.js
+```
+
+Start the C++ server and gateway with the same non-committed internal upload
+credential (32 characters minimum). For example, in one test shell:
+
+```sh
+export CHATSERVICE_INTERNAL_SECRET="$(openssl rand -hex 32)"
+./build/bin/chat_server --db /tmp/chatservice-local.sqlite3 &
+cd ws-gateway
+npm start
+```
+
+Without this value, chat still works but `POST /api/upload` fails closed with
+HTTP 503. The credential is only for the loopback gateway-to-server trust
+boundary; users still authenticate uploads with a Bearer session token.
+
+Serve `web-client/` from a local HTTP server or Nginx. If it uses a different
+port from the gateway, set Advanced Settings to `ws://127.0.0.1:9000/ws`.
+
+### Manual Test Checklist
+
+1. Back up the database and verify `integrity_check = ok`.
+2. Register Alice and Bob; confirm duplicate usernames are rejected.
+3. Confirm wrong-password login is rejected.
+4. Complete friend request/accept and restart persistence checks.
+5. Verify friend-only offline/online presence after disconnect/reconnect.
+6. Send private text and reload history.
+7. Upload an image and a normal file; verify preview/download.
+8. Reject oversized and disallowed-MIME uploads.
+9. Test video invite/accept/reject/end and WebRTC signaling.
+10. Build Qt and test registration, login, text, rooms, history, and search.
+11. Test `/` and `/ws` through staging Nginx. Run the mandatory HTTP upload
+    E2E directly against the loopback gateway on port 9000.
+12. Confirm a direct `register_file` request without the internal gateway
+    credential is rejected.
+
+`GET /uploads/...` requires a short-lived HMAC query generated only after a
+fresh session and conversation-authorization check. Keep gateway port 9000
+private so every public request still crosses the reviewed reverse-proxy edge.
 
 ## Architecture
 
 - `server/ChatServer.*` integrates muduo `EventLoop` and `TcpServer`, configures the worker event-loop pool, owns connection lifecycle, and routes requests.
-- `server/ChatSession.*` stores per-connection state, including the logged-in username.
-- `server/ChatStorage.*` owns SQLite persistence, history queries, and JSON history export.
+- `server/ChatSession.*` stores per-connection state, including the logged-in username and current raw session token.
+- `server/ChatStorage.*` owns SQLite persistence, authoritative room membership, history queries, and JSON history export.
 - `server/CallManager.*` owns the mutex-protected one-to-one call state machine.
+- `server/services/AuthService.*` owns registration, login, token restore, and logout.
+- `server/services/FriendService.*` owns friend search/request/accept/remove operations.
+- `server/security/PasswordHasher.*` owns password hashing and token generation.
 - `server/UserManager.*` maintains the thread-safe online user map and supports one-lock connection snapshots for broadcasts.
-- `server/RoomManager.*` maintains thread-safe room membership and returns member-name snapshots.
 - `server/ServerMetrics.*` records online users, message rate, average latency, total connections, and dropped connections.
 - `client/` contains the muduo `TcpClient` wrapper and an interactive command-line client.
 - `qt-client/` contains the Qt 6 Widgets GUI client.
@@ -24,7 +131,7 @@ The server and client speak a simple line-delimited JSON protocol: each TCP mess
 - `web-client/` contains a plain HTML/CSS/JavaScript browser client.
 - `web-client/webrtc.js` owns browser media capture and `RTCPeerConnection` behavior.
 
-The server binds to `chatservice::kServerHost:chatservice::kServerPort` from `common/Config.h`. Public deployments can bind the server to `0.0.0.0`; keep that separate from the Qt client's default connection host in `qt-client/src/ClientConfig.h`.
+The repository server binds to `chatservice::kServerHost:chatservice::kServerPort` from `common/Config.h`, currently loopback `127.0.0.1:8888`. Keep that plaintext listener private. Native remote clients connect through the TLS entry in `tools/tls-proxy.js`; the checked-in proxy defaults to a local test listener and no cloud target is currently authorized.
 
 ## Directory Structure
 
@@ -49,8 +156,6 @@ ChatService/
 |   |-- ChatSession.h
 |   |-- ChatStorage.cc
 |   |-- ChatStorage.h
-|   |-- RoomManager.cc
-|   |-- RoomManager.h
 |   |-- ServerMetrics.cc
 |   |-- ServerMetrics.h
 |   |-- UserManager.cc
@@ -81,7 +186,13 @@ Requests and responses are line-delimited JSON objects. Existing request fields 
 Login:
 
 ```json
-{"type":"login","username":"alice"}
+{"type":"login","username":"alice","password":"correct horse battery staple"}
+```
+
+Registration:
+
+```json
+{"type":"register","username":"alice","display_name":"Alice","password":"correct horse battery staple"}
 ```
 
 Logout:
@@ -120,17 +231,25 @@ Load private or room history:
 {"type":"history_room","room":"lobby","limit":50}
 ```
 
+Search text messages in the current authorized conversation:
+
+```json
+{"type":"search_history","conversation_type":"private","conversation_id":"alice","query":"release blocker","limit":20}
+{"type":"search_history","conversation_type":"room","conversation_id":"lobby","query":"deployment","before_message_id":"42"}
+```
+
 The command-line client adds a `sent_at_us` field to generated JSON requests. The server uses it for end-to-end latency. Raw JSON clients may also include that field.
 
 Server responses use JSON too:
 
 ```json
-{"type":"ok","message":"logged in as alice"}
+{"type":"login_result","success":"true","message":"login succeeded","username":"alice","display_name":"Alice","token":"<64 hex characters>","expires_at":"1712592000","duplicate_policy":"allow_multiple_devices"}
 {"type":"ok","message":"private message saved","target":"bob","id":"12","created_at":"1710000000"}
 {"type":"private","from":"bob","message":"hello","id":"13","created_at":"1710000001"}
 {"type":"room","room":"lobby","from":"alice","message":"hello everyone","id":"14","created_at":"1710000002"}
 {"type":"history_private_result","peer":"alice","messages":[{"id":1,"sender":"alice","receiver":"bob","content":"hello","created_at":1710000000}]}
 {"type":"history_room_result","room":"lobby","messages":[{"id":2,"sender":"alice","room":"lobby","content":"hello everyone","created_at":1710000000}]}
+{"type":"search_history_result","conversation_type":"private","conversation_id":"alice","query":"hello","has_more":false,"next_before_message_id":1,"messages":[{"id":1,"sender":"alice","receiver":"bob","content":"hello","created_at":1710000000}]}
 ```
 
 ## Client Commands
@@ -138,7 +257,8 @@ Server responses use JSON too:
 The command-line client accepts command text and converts it to JSON:
 
 ```text
-LOGIN alice
+REGISTER alice password123 Alice
+LOGIN alice password123
 LOGOUT
 USERS
 PRIVATE target_username message
@@ -148,6 +268,8 @@ LEAVE room_name
 ROOM_MSG room_name message
 HISTORY_PRIVATE peer [limit]
 HISTORY_ROOM room [limit]
+SEARCH_PRIVATE peer query
+SEARCH_ROOM room query
 ```
 
 You can also paste a raw JSON request that follows the protocol.
@@ -169,8 +291,15 @@ The gateway creates one TCP connection to the C++ server for each browser WebSoc
 By default the gateway listens on `127.0.0.1:9000` and connects to the chat server at `127.0.0.1:8888`. Override these values with environment variables:
 
 ```sh
-WS_HOST=127.0.0.1 WS_PORT=9000 CHAT_TCP_HOST=127.0.0.1 CHAT_TCP_PORT=8888 npm start
+CHATSERVICE_INTERNAL_SECRET='<same 32+ character value used by chat_server>' \
+WS_ALLOWED_ORIGINS='http://127.0.0.1:8080' \
+WS_HOST=127.0.0.1 WS_PORT=9000 \
+CHAT_TCP_HOST=127.0.0.1 CHAT_TCP_PORT=8888 npm start
 ```
+
+`WS_ALLOWED_ORIGINS` is mandatory for browser connections. It is a
+comma-separated list of exact HTTP(S) origins; missing origins, wildcards, and
+lookalike prefixes or suffixes are rejected during the upgrade handshake.
 
 The web client reuses the existing request and response names: `login`, `logout`, `users`, `private`, `create_room`, `join`, `leave`, `room_msg`, `history_private`, and `history_room`. The server has no room-list API, so the browser keeps joined rooms locally, just like the Qt client.
 
@@ -252,6 +381,7 @@ const RTC_CONFIG = {
 1. Build and start the C++ server:
 
    ```sh
+   export CHATSERVICE_INTERNAL_SECRET="$(openssl rand -hex 32)"
    ./build/bin/chat_server
    ```
 
@@ -260,6 +390,7 @@ const RTC_CONFIG = {
    ```sh
    cd ws-gateway
    npm ci
+   export CHATSERVICE_INTERNAL_SECRET='<same value used in step 1>'
    npm start
    ```
 
@@ -300,12 +431,12 @@ The server calls `TcpServer::setThreadNum(kWorkerThreadCount)` with `kWorkerThre
 The main shared state is intentionally narrow:
 
 - User lookup is protected by one mutex inside `UserManager`.
-- Room membership is protected by one mutex inside `RoomManager`.
+- Room membership is persistent SQLite state protected by `ChatStorage`; room access-control transitions are serialized before taking member snapshots.
 - Per-connection `ChatSession` lookup uses muduo connection context instead of a global session map on the message hot path.
 - Broadcasts first take short snapshots, then release locks before sending.
 - Room broadcast serializes the JSON event once and reuses the same string for every recipient.
 
-This keeps lock hold time bounded by map/set lookup and snapshot creation. Network sends happen after locks are released, which avoids blocking user and room state behind slow clients.
+Network sends happen after the persistent member snapshot has been loaded and storage locks are released, which avoids holding room state behind slow clients.
 
 ## Metrics And Benchmark Output
 
@@ -417,7 +548,12 @@ For a safe offline export, stop the server or point at a stable database copy, t
 
 ## Stress Test
 
-The stress tool is a C++ executable that uses `std::thread` and POSIX sockets. By default it starts 1000 concurrent clients. Each client connects, logs in as `stress_N`, and sends one self-addressed private message every second.
+The C++ stress tool uses `std::thread` and POSIX sockets. By default it starts
+1000 concurrent clients. Against a dedicated benchmark database, each client
+registers/logs in with a test-only password, joins its own room, and sends one
+room message per second. The Python benchmark under `stress-test/` additionally
+creates accepted friend pairs for private-message mode. Account and friendship
+setup occurs before its timed message phase.
 
 ```sh
 ./build/bin/stress_client --clients 1000 --duration 60 --csv stress_results.csv
@@ -459,29 +595,38 @@ Start one or more CLI clients in other terminals:
 ./build/bin/chat_client
 ```
 
-The Qt GUI client defaults to `47.109.187.23:8888` from `qt-client/src/ClientConfig.h`. The login page hides host and port by default; use Advanced Settings to override them.
+The Qt GUI client defaults to the local TLS test entry at `localhost:9443` from
+`qt-client/src/ClientConfig.h`. For a locally generated CA, set
+`CHATSERVICE_CA_CERT` to its PEM certificate. Leave it unset for certificates
+already trusted by the operating system. The client validates both the chain
+and host name and has no plaintext fallback.
 
 Start the WebSocket gateway in another terminal:
 
 ```sh
 cd ws-gateway
+export CHATSERVICE_INTERNAL_SECRET='<same value used by chat_server>'
+export WS_ALLOWED_ORIGINS='http://127.0.0.1:8080'
 npm start
 ```
 
 With the default configuration, the gateway listens on `ws://127.0.0.1:9000` and connects to `127.0.0.1:8888` for the C++ server. In production, Nginx exposes the gateway through `/ws`; port 9000 remains private.
 
-Open the browser client locally by opening:
+Serve the browser client from the explicitly allowed local origin:
 
-```text
-web-client/index.html
+```sh
+python3 -m http.server 8080 --directory web-client
 ```
 
-When opened from disk, the login page falls back to `ws://localhost:9000` in Advanced Settings. When served through a domain, it automatically uses the current host plus `/ws`, such as `wss://chat.example.com/ws`.
+Opening the page directly from `file://` produces an opaque browser Origin and
+is intentionally rejected. When served through HTTP(S), the page derives the
+WebSocket URL from the current host and `/ws`.
 
 Example session:
 
 ```text
-LOGIN alice
+REGISTER alice password123 Alice
+LOGIN alice password123
 CREATE_ROOM lobby
 JOIN lobby
 ROOM_MSG lobby hello room
@@ -489,64 +634,32 @@ PRIVATE bob hello
 LOGOUT
 ```
 
-Type `/quit` or press Ctrl-D to exit the client. Disconnecting also logs the user out and removes that user from all rooms.
+Type `/quit` or press Ctrl-D to exit the client. Disconnecting removes that
+connection from online/room state but intentionally keeps its database token
+valid for reconnect; explicit `LOGOUT` revokes the current token.
 
-## Production Deployment: aletheia6.top
+## Deployment Preparation (Target Unknown)
 
-The production browser client is served from:
-
-```text
-Domain:   https://aletheia6.top
-Web root: /var/www/aletheia-chat
-Gateway:  127.0.0.1:9000
-Server:   127.0.0.1:8888 from the gateway
-```
-
-The C++ server remains available on public TCP port 8888 for the Qt desktop client. Browser traffic never connects to that raw port. Nginx serves the static files and upgrades `/ws` requests before proxying them to the loopback-only Node.js gateway:
+No cloud host is currently authorized. Do not infer a hostname, account, path,
+service name, or secret from repository history or old records. The local
+deployment shape is:
 
 ```text
 Browser -> HTTPS / WSS -> Nginx -> 127.0.0.1:9000 -> 127.0.0.1:8888
-Qt client -----------------------------------------------> public TCP :8888
+Qt      -> optional validated TLS entry ---------------> 127.0.0.1:8888
+CLI     -> loopback-only plaintext test ---------------> 127.0.0.1:8888
 ```
 
 Deployment templates are stored under `deploy/`:
 
-- `deploy/aletheia-chat.nginx` is the Nginx HTTPS server block and HTTP redirect.
-- `deploy/chat-server.service` keeps the existing C++ server running through systemd.
-- `deploy/ecosystem.config.cjs` keeps the WebSocket gateway running through PM2.
+- `deploy/chat-server.service` is a systemd token template.
+- `deploy/ecosystem.config.cjs` defaults to the web gateway only and fails
+  closed unless target paths, exact origins, and the shared secret are supplied
+  outside Git. Native Qt TLS is opt-in and then also requires certificate and
+  listener settings.
+- `deploy/chatservice.nginx.template` contains tokenized HTTPS, WebSocket,
+  authenticated upload/grant, and signed-download routes.
+- `deploy/TARGET_STATUS.md` is the mandatory authorization gate.
 
-Manage the C++ server:
-
-```sh
-systemctl status chat-server
-systemctl restart chat-server
-journalctl -u chat-server -n 100 --no-pager
-```
-
-Manage the WebSocket gateway:
-
-```sh
-pm2 status
-pm2 restart chat-ws-gateway
-pm2 logs chat-ws-gateway --lines 100
-pm2 save
-```
-
-Validate and reload Nginx:
-
-```sh
-nginx -t
-systemctl reload nginx
-```
-
-Test the deployment:
-
-```sh
-curl -I https://aletheia6.top/
-curl -I https://www.aletheia6.top/
-systemctl is-active chat-server nginx
-pm2 status
-ss -ltnp | grep -E ':(80|443|8888|9000)\b'
-```
-
-HTTPS is managed by Certbot's Nginx integration. Certificates cover both `aletheia6.top` and `www.aletheia6.top`, HTTP redirects to HTTPS, and the unchanged frontend automatically switches from `ws://.../ws` to `wss://.../ws`.
+See `deploy/README.md` for local template validation and the backup-first staged
+sequence. None of those files authorizes SSH, deployment, or service changes.

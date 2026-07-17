@@ -180,13 +180,35 @@ bool buildRequestFromCommand(const std::string& line,
   if (command == "LOGIN")
   {
     std::string username;
-    if (!readToken(trimmed, &pos, &username) || hasExtraText(trimmed, pos))
+    std::string password;
+    if (!readToken(trimmed, &pos, &username) ||
+        !readToken(trimmed, &pos, &password) ||
+        hasExtraText(trimmed, pos))
     {
-      *error = "usage: LOGIN username";
+      *error = "usage: LOGIN username password";
       return false;
     }
     object["type"] = "login";
     object["username"] = username;
+    object["password"] = password;
+    return finishObject(object, jsonLine);
+  }
+
+  if (command == "REGISTER")
+  {
+    std::string username;
+    std::string password;
+    if (!readToken(trimmed, &pos, &username) ||
+        !readToken(trimmed, &pos, &password))
+    {
+      *error = "usage: REGISTER username password [display_name]";
+      return false;
+    }
+    object["type"] = "register";
+    object["username"] = username;
+    object["password"] = password;
+    const std::string displayName = restOfLine(trimmed, pos);
+    object["display_name"] = displayName.empty() ? username : displayName;
     return finishObject(object, jsonLine);
   }
 
@@ -231,6 +253,8 @@ bool buildRequestFromCommand(const std::string& line,
     object["type"] = "private";
     object["target"] = target;
     object["message"] = message;
+    object["client_message_id"] =
+        "cli-" + std::to_string(currentTimeMicros());
     return finishObject(object, jsonLine);
   }
 
@@ -292,6 +316,8 @@ bool buildRequestFromCommand(const std::string& line,
     object["type"] = "room_msg";
     object["room"] = room;
     object["message"] = message;
+    object["client_message_id"] =
+        "cli-" + std::to_string(currentTimeMicros());
     return finishObject(object, jsonLine);
   }
 
@@ -340,6 +366,33 @@ bool buildRequestFromCommand(const std::string& line,
       *error = "usage: HISTORY_ROOM room [limit]";
       return false;
     }
+    return finishObject(object, jsonLine);
+  }
+
+  if (command == "SEARCH_PRIVATE" || command == "SEARCH_ROOM")
+  {
+    std::string conversationId;
+    if (!readToken(trimmed, &pos, &conversationId))
+    {
+      *error = command == "SEARCH_PRIVATE"
+          ? "usage: SEARCH_PRIVATE peer query"
+          : "usage: SEARCH_ROOM room query";
+      return false;
+    }
+
+    const std::string query = restOfLine(trimmed, pos);
+    if (query.empty())
+    {
+      *error = command == "SEARCH_PRIVATE"
+          ? "usage: SEARCH_PRIVATE peer query"
+          : "usage: SEARCH_ROOM room query";
+      return false;
+    }
+    object["type"] = "search_history";
+    object["conversation_type"] =
+        command == "SEARCH_PRIVATE" ? "private" : "room";
+    object["conversation_id"] = conversationId;
+    object["query"] = query;
     return finishObject(object, jsonLine);
   }
 

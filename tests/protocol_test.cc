@@ -47,11 +47,22 @@ int main()
   }
 
   std::string line;
-  if (!chatservice::buildRequestFromCommand("LOGIN alice", &line, &error) ||
+  if (!chatservice::buildRequestFromCommand(
+          "LOGIN alice password123", &line, &error) ||
       !parseLine(line, &object) ||
       object["type"] != "login" ||
       object["username"] != "alice" ||
+      object["password"] != "password123" ||
       object["sent_at_us"].empty())
+  {
+    return 1;
+  }
+
+  if (!chatservice::buildRequestFromCommand(
+          "REGISTER bob password123 Bob Smith", &line, &error) ||
+      !parseLine(line, &object) ||
+      object["type"] != "register" ||
+      object["display_name"] != "Bob Smith")
   {
     return 1;
   }
@@ -60,7 +71,8 @@ int main()
           "PRIVATE bob hello there", &line, &error) ||
       !parseLine(line, &object) ||
       object["target"] != "bob" ||
-      object["message"] != "hello there")
+      object["message"] != "hello there" ||
+      object["client_message_id"].empty())
   {
     return 1;
   }
@@ -70,7 +82,8 @@ int main()
       !parseLine(line, &object) ||
       object["type"] != "room_msg" ||
       object["room"] != "lobby" ||
-      object["message"] != "hello room")
+      object["message"] != "hello room" ||
+      object["client_message_id"].empty())
   {
     return 1;
   }
@@ -103,6 +116,28 @@ int main()
       object["type"] != "history_private" ||
       object["peer"] != "bob" ||
       object["limit"] != "25")
+  {
+    return 1;
+  }
+
+  if (!chatservice::buildRequestFromCommand(
+          "SEARCH_PRIVATE bob release blocker", &line, &error) ||
+      !parseLine(line, &object) ||
+      object["type"] != "search_history" ||
+      object["conversation_type"] != "private" ||
+      object["conversation_id"] != "bob" ||
+      object["query"] != "release blocker")
+  {
+    return 1;
+  }
+
+  if (!chatservice::buildRequestFromCommand(
+          "SEARCH_ROOM lobby deployment note", &line, &error) ||
+      !parseLine(line, &object) ||
+      object["type"] != "search_history" ||
+      object["conversation_type"] != "room" ||
+      object["conversation_id"] != "lobby" ||
+      object["query"] != "deployment note")
   {
     return 1;
   }

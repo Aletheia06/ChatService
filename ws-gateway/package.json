@@ -6,13 +6,17 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check config.js && node --check server.js"
+    "check": "node --check config.js && node --check origin-policy.js && node --check download-auth.js && node --check upload.js && node --check server.js",
+    "test": "node --test *.test.js"
   },
   "engines": {
     "node": ">=18"
   },
   "dependencies": {
+    "busboy": "^1.6.0",
     "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "yaml": "^2.9.0"
   }
 }
-
