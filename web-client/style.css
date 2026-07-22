@@ -1155,9 +1155,48 @@ input:focus {
 
 .conversation-sidebar .user-list-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
   align-items: center;
   gap: 5px;
+}
+
+.conversation-sidebar .pending-friend-row {
+  border: 1px solid #f59e0b;
+  border-radius: 9px;
+  background: #fffbeb;
+  padding: 3px;
+}
+
+.conversation-sidebar .pending-request-button {
+  min-height: 30px;
+  border: 1px solid #d97706;
+  border-radius: 8px;
+  background: #f59e0b;
+  color: #ffffff;
+  padding: 4px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.conversation-sidebar .pending-request-button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.friend-nav-badge {
+  display: inline-flex;
+  min-width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+  margin-left: 3px;
+  border-radius: 999px;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 16px;
 }
 
 .conversation-sidebar .user-list-row .video-call-button,

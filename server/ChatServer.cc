@@ -636,7 +636,8 @@ std::string buildBlockedUsersResponse(
 }
 
 std::string buildFriendRequestsResponse(
-    const std::vector<FriendRequest>& requests)
+    const std::vector<FriendRequest>& requests,
+    const std::string& username)
 {
   std::ostringstream stream;
   stream << "{\"type\":\"friend_requests\",\"requests\":[";
@@ -657,7 +658,17 @@ std::string buildFriendRequestsResponse(
                           "from_display_name",
                           requests[i].fromDisplayName,
                           &first);
+    appendJsonStringField(&stream,
+                          "to_username",
+                          requests[i].toUsername,
+                          &first);
     appendJsonIntField(&stream, "created_at", requests[i].createdAt, &first);
+    appendJsonStringField(&stream,
+                          "direction",
+                          requests[i].toUsername == username
+                              ? "incoming"
+                              : "outgoing",
+                          &first);
     stream << "}";
   }
   stream << "]}\n";
@@ -1141,7 +1152,7 @@ void ChatServer::sendFriendRequests(const ChatSessionPtr& session)
     return;
   }
   session->connection()->send(buildFriendRequestsResponse(
-      friendService_.incomingRequests(user.id)));
+      friendService_.pendingRequests(user.id), username));
 }
 
 void ChatServer::sendFriendRequest(const ChatSessionPtr& session,

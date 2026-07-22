@@ -68,7 +68,8 @@ transaction; failure rolls both changes back. The current token remains valid.
 - `search_user` -> `search_user_result`
 - `send_friend_request` -> `friend_request_result`
 - `friend_request_received`
-- `friend_requests`
+- `friend_requests` (includes both `incoming` and `outgoing` pending requests;
+  each request contains a `direction` field)
 - `accept_friend_request`
 - `reject_friend_request`
 - `remove_friend`

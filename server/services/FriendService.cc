@@ -28,6 +28,12 @@ std::vector<FriendRequest> FriendService::incomingRequests(
   return storage_->listIncomingFriendRequests(userId);
 }
 
+std::vector<FriendRequest> FriendService::pendingRequests(
+    int64_t userId) const
+{
+  return storage_->listPendingFriendRequests(userId);
+}
+
 bool FriendService::sendRequest(int64_t requesterId,
                                 const std::string& targetUsername,
                                 FriendRequest* request,

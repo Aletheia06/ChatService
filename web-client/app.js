@@ -48,6 +48,7 @@ const state = {
   current: null,
   users: new Set(),
   friendPresence: new Map(),
+  pendingFriends: new Map(),
   friendRequests: [],
   blockedUsers: [],
   sessions: [],
@@ -104,6 +105,7 @@ const elements = {
   newPasswordInput: document.getElementById('newPasswordInput'),
   changePasswordButton: document.getElementById('changePasswordButton'),
   sessionStatus: document.getElementById('sessionStatus'),
+  friendNavBadge: document.getElementById('friendNavBadge'),
   usersList: document.getElementById('usersList'),
   refreshUsersButton: document.getElementById('refreshUsersButton'),
   friendSearchInput: document.getElementById('friendSearchInput'),
@@ -202,6 +204,13 @@ function setConnectionStatus(text, mode) {
 function setActionStatus(text, isError = false) {
   elements.actionStatus.textContent = text;
   elements.actionStatus.classList.toggle('error', isError);
+}
+
+function updateFriendRequestBadge() {
+  const incomingCount = Array.from(state.pendingFriends.values())
+    .filter((pending) => pending.direction === 'incoming').length;
+  elements.friendNavBadge.textContent = incomingCount > 99 ? '99+' : String(incomingCount);
+  elements.friendNavBadge.hidden = incomingCount === 0;
 }
 
 function setSessionStatus(text, isError = false) {
@@ -339,6 +348,12 @@ function appendRecentContent(item, conversation) {
 function userItemText(username) {
   const conversation = state.conversations.get(conversationKey(CONVERSATION.PRIVATE, username));
   const prefix = conversation && conversation.unreadCount > 0 ? `(${conversation.unreadCount}) ` : '';
+  const pending = state.pendingFriends.get(username);
+  if (pending) {
+    return pending.direction === 'incoming'
+      ? `${prefix}🔔 Incoming request · @${username}`
+      : `${prefix}⏳ Waiting for acceptance · @${username}`;
+  }
   const online = state.friendPresence.get(username) === true;
   return `${prefix}${online ? '●' : '○'} @ ${username}`;
 }
@@ -543,7 +558,8 @@ function renderUsers() {
   const callBusy = hasCurrentCall();
   for (const username of users) {
     const row = document.createElement('div');
-    row.className = 'user-list-row';
+    const pending = state.pendingFriends.get(username);
+    row.className = pending ? 'user-list-row pending-friend-row' : 'user-list-row';
 
     const chatButton = document.createElement('button');
     chatButton.type = 'button';
@@ -557,6 +573,19 @@ function renderUsers() {
     chatButton.addEventListener('click', () => {
       selectConversation(CONVERSATION.PRIVATE, username);
     });
+
+    if (pending && pending.direction === 'incoming') {
+      const acceptButton = document.createElement('button');
+      acceptButton.type = 'button';
+      acceptButton.className = 'pending-request-button';
+      acceptButton.textContent = 'Accept';
+      acceptButton.title = `Accept friend request from ${username}`;
+      acceptButton.addEventListener('click', () => {
+        acceptButton.disabled = true;
+        sendMessage('accept_friend_request', { request_id: pending.requestId });
+      });
+      row.appendChild(acceptButton);
+    }
 
     const callButton = document.createElement('button');
     callButton.type = 'button';
@@ -1781,14 +1810,42 @@ function handleServerMessage(message) {
   }
 
   if (type === SERVER_TYPES.FRIEND_REQUESTS) {
-    state.friendRequests = Array.isArray(message.requests) ? message.requests : [];
+    const requests = Array.isArray(message.requests) ? message.requests : [];
+    state.friendRequests = requests.filter(
+      (request) => (request.direction || 'incoming') === 'incoming'
+    );
+    state.pendingFriends.clear();
+    for (const request of requests) {
+      const direction = request.direction || 'incoming';
+      const username = direction === 'incoming'
+        ? request.from_username
+        : request.to_username;
+      if (username && request.request_id) {
+        state.pendingFriends.set(username, {
+          direction,
+          requestId: request.request_id
+        });
+        state.users.add(username);
+        state.friendPresence.delete(username);
+      }
+    }
     renderFriendRequests();
+    renderUsers();
+    updateFriendRequestBadge();
     return;
   }
 
   if (type === SERVER_TYPES.FRIEND_REQUEST_RECEIVED) {
     state.friendRequests.push(message);
+    state.pendingFriends.set(message.from_username, {
+      direction: 'incoming',
+      requestId: message.request_id
+    });
+    state.users.add(message.from_username);
+    state.friendPresence.delete(message.from_username);
     renderFriendRequests();
+    renderUsers();
+    updateFriendRequestBadge();
     setActionStatus(`Friend request from ${message.from_username}.`);
     return;
   }
@@ -2348,6 +2405,8 @@ function finishLogout(message = 'Logged out.') {
   state.current = null;
   state.users.clear();
   state.friendPresence.clear();
+  state.pendingFriends.clear();
+  updateFriendRequestBadge();
   state.friendRequests = [];
   state.blockedUsers = [];
   renderBlockedUsers();

@@ -1196,6 +1196,44 @@ std::vector<FriendRequest> ChatStorage::listIncomingFriendRequests(
   return requests;
 }
 
+std::vector<FriendRequest> ChatStorage::listPendingFriendRequests(
+    int64_t userId)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<FriendRequest> requests;
+  sqlite3_stmt* statement = NULL;
+  const char* sql =
+      "SELECT r.id, r.from_user_id, u.username, u.display_name, "
+      "r.to_user_id, recipient.username, r.status, r.created_at "
+      "FROM friend_requests r "
+      "JOIN users u ON u.id = r.from_user_id "
+      "JOIN users recipient ON recipient.id = r.to_user_id "
+      "WHERE (r.to_user_id = ? OR r.from_user_id = ?) "
+      "AND r.status = 'pending' "
+      "ORDER BY r.created_at ASC;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &statement, NULL) != SQLITE_OK)
+  {
+    return requests;
+  }
+  sqlite3_bind_int64(statement, 1, userId);
+  sqlite3_bind_int64(statement, 2, userId);
+  while (sqlite3_step(statement) == SQLITE_ROW)
+  {
+    FriendRequest request;
+    request.id = sqlite3_column_int64(statement, 0);
+    request.fromUserId = sqlite3_column_int64(statement, 1);
+    request.fromUsername = columnText(statement, 2);
+    request.fromDisplayName = columnText(statement, 3);
+    request.toUserId = sqlite3_column_int64(statement, 4);
+    request.toUsername = columnText(statement, 5);
+    request.status = columnText(statement, 6);
+    request.createdAt = sqlite3_column_int64(statement, 7);
+    requests.push_back(request);
+  }
+  sqlite3_finalize(statement);
+  return requests;
+}
+
 bool ChatStorage::createFriendRequest(int64_t requesterId,
                                       const std::string& targetUsername,
                                       int64_t timestamp,

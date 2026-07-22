@@ -139,6 +139,7 @@ class ChatStorage
                                        int limit);
   std::vector<UserSummary> listFriends(int64_t userId);
   std::vector<FriendRequest> listIncomingFriendRequests(int64_t userId);
+  std::vector<FriendRequest> listPendingFriendRequests(int64_t userId);
   bool createFriendRequest(int64_t requesterId,
                            const std::string& targetUsername,
                            int64_t timestamp,

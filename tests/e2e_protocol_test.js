@@ -143,6 +143,18 @@ async function main() {
     const request = await bobRequest;
     assert.equal(request.from_username, aliceName);
 
+    alice.send({ type: 'friend_requests' });
+    const outgoingRequests = await alice.waitFor((m) => m.type === 'friend_requests');
+    assert.equal(outgoingRequests.requests.length, 1);
+    assert.equal(outgoingRequests.requests[0].direction, 'outgoing');
+    assert.equal(outgoingRequests.requests[0].to_username, bobName);
+
+    bob.send({ type: 'friend_requests' });
+    const incomingRequests = await bob.waitFor((m) => m.type === 'friend_requests');
+    assert.equal(incomingRequests.requests.length, 1);
+    assert.equal(incomingRequests.requests[0].direction, 'incoming');
+    assert.equal(incomingRequests.requests[0].from_username, aliceName);
+
     const aliceAccepted = alice.waitFor(
       (m) => m.type === 'friend_request_result' && m.action === 'accepted'
     );

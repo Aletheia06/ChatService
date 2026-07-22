@@ -18,6 +18,7 @@ class FriendService
                                        const std::string& query) const;
   std::vector<UserSummary> friends(int64_t userId) const;
   std::vector<FriendRequest> incomingRequests(int64_t userId) const;
+  std::vector<FriendRequest> pendingRequests(int64_t userId) const;
   bool sendRequest(int64_t requesterId,
                    const std::string& targetUsername,
                    FriendRequest* request,
