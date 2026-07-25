@@ -118,6 +118,7 @@ const elements = {
   joinRoomButton: document.getElementById('joinRoomButton'),
   leaveRoomButton: document.getElementById('leaveRoomButton'),
   recentList: document.getElementById('recentList'),
+  mobileBackButton: document.getElementById('mobileBackButton'),
   chatTitle: document.getElementById('chatTitle'),
   historySearchForm: document.getElementById('historySearchForm'),
   historySearchInput: document.getElementById('historySearchInput'),
@@ -1532,6 +1533,7 @@ function selectConversation(type, id) {
   const conversation = getConversation(type, id);
   conversation.unreadCount = 0;
   state.current = { type, id };
+  elements.mainView.classList.add('mobile-chat-open');
 
   if (type === CONVERSATION.PRIVATE) {
     state.users.add(id);
@@ -1545,6 +1547,10 @@ function selectConversation(type, id) {
   renderMessages();
   setActionStatus(conversationTitle(type, id));
   elements.messageInput.focus();
+}
+
+function showMobileConversationList() {
+  elements.mainView.classList.remove('mobile-chat-open');
 }
 
 function connectAndLogin(username, password, mode = 'login', token = '') {
@@ -2433,6 +2439,7 @@ function finishLogout(message = 'Logged out.') {
     state.ws = null;
   }
   elements.mainView.hidden = true;
+  elements.mainView.classList.remove('mobile-chat-open');
   elements.loginView.hidden = false;
   setLoginEnabled(true);
   setLoginStatus(message);
@@ -2591,6 +2598,7 @@ elements.cameraCallButton.addEventListener('click', () => {
 
 for (const navigationButton of document.querySelectorAll('[data-sidebar-target]')) {
   navigationButton.addEventListener('click', () => {
+    showMobileConversationList();
     const targetId = navigationButton.dataset.sidebarTarget;
     for (const section of document.querySelectorAll('.conversation-section')) {
       section.hidden = section.id !== targetId;
@@ -2602,6 +2610,8 @@ for (const navigationButton of document.querySelectorAll('[data-sidebar-target]'
     }
   });
 }
+
+elements.mobileBackButton.addEventListener('click', showMobileConversationList);
 
 window.addEventListener('beforeunload', () => {
   if (!hasCurrentCall() || !isSocketOpen()) {
