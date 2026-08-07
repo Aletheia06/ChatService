@@ -244,6 +244,38 @@ Start exploratory with `--duration-per-level 20` and a coarse ladder, then
 tighten the ladder around the transition and repeat the boundary levels at
 least three times.
 
+## Authentication-flood verification
+
+`auth_flood.py` reproduces the CPU-denial-of-service attack surface of the
+current architecture as a controlled test. Every register/login request
+triggers a full PBKDF2 hash (210,000 HMAC-SHA256 iterations) that the server
+executes while holding its global `authStateMutex_`, so a flood of concurrent
+auth requests pins every worker thread and starves other users.
+
+The flood is safe for the database: it uses an *existing* username, so
+register requests pay the PBKDF2 cost and then fail on the unique-constraint
+INSERT, and login requests fail the password check. No account is created.
+
+```sh
+python3 stress-test/auth_flood.py \
+  --host 127.0.0.1 --port 8888 \
+  --username <an-existing-account> \
+  --mode register \
+  --connections 100 \
+  --duration 30
+```
+
+- `--mode register` (default): duplicate registrations of `--username`.
+- `--mode login`: wrong-password logins of `--username`.
+- `--connections N`: concurrent sockets; each loops firing auth requests.
+- `--duration SECONDS`: how long to keep flooding before closing all sockets.
+- Ctrl-C stops the flood; the server then keeps draining queued auth requests,
+  so recovery can outlast the flood duration.
+
+The summary reports request rate, response latency (p50/p95/max), and timeout
+counts. Run it only against a throwaway benchmark server you control, and
+expect the server to freeze for as long as the flood (plus drain time) lasts.
+
 ## Recommended test plan
 
 1. Run `connect_only` to find the connection/login ceiling without message traffic.
