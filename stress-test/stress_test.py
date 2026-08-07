@@ -1018,6 +1018,8 @@ class Benchmark:
         p50 = percentile(latency.values_ms, 50)
         p95 = percentile(latency.values_ms, 95)
         p99 = percentile(latency.values_ms, 99)
+        p999 = percentile(latency.values_ms, 99.9)
+        p9999 = percentile(latency.values_ms, 99.99)
 
         failed_connections = self.args.users - metrics.successful_connections
         connection_failure_rate = (
@@ -1100,6 +1102,8 @@ class Benchmark:
             "p50_latency_ms": p50,
             "p95_latency_ms": p95,
             "p99_latency_ms": p99,
+            "p999_latency_ms": p999,
+            "p9999_latency_ms": p9999,
             "max_latency_ms": latency.maximum_ms if latency.seen else None,
             "latency_samples_seen": latency.seen,
             "latency_samples_recorded": len(latency.values_ms),
@@ -1242,6 +1246,8 @@ def print_summary(summary: dict[str, Any], results_dir_value: str) -> None:
         f"p50={format_metric(summary['p50_latency_ms'])} "
         f"p95={format_metric(summary['p95_latency_ms'])} "
         f"p99={format_metric(summary['p99_latency_ms'])} "
+        f"p999={format_metric(summary['p999_latency_ms'])} "
+        f"p9999={format_metric(summary['p9999_latency_ms'])} "
         f"max={format_metric(summary['max_latency_ms'])}"
     )
     print(

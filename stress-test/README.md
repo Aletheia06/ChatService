@@ -1,5 +1,9 @@
 # ChatService stress test
 
+> **Running on a remote Ubuntu server over SSH?** Follow
+> [REMOTE_RUN.md](REMOTE_RUN.md) — it covers dependency install, build,
+> server startup, the saturation scan, and result interpretation end to end.
+
 This directory contains a headless Python 3 benchmark for the C++ chat server. It connects directly to the server's newline-delimited TCP JSON protocol on port `8888`; it does not use the Qt client, web frontend, or WebSocket gateway.
 
 The benchmark uses the exact server request fields:
@@ -132,7 +136,7 @@ Important fields:
 - `sent_throughput_messages_per_second`: chat requests sent per second.
 - `received_throughput_deliveries_per_second`: valid fan-out deliveries received per second.
 - `average_latency_ms`: exact streaming average over every valid received delivery.
-- `p50_latency_ms`, `p95_latency_ms`, `p99_latency_ms`: calculated from the bounded latency reservoir.
+- `p50_latency_ms`, `p95_latency_ms`, `p99_latency_ms`, `p999_latency_ms`, `p9999_latency_ms`: calculated from the bounded latency reservoir (the 99.9th and 99.99th percentiles are the long-tail indicators).
 - `latency_percentiles_are_sampled`: `true` when more deliveries were seen than retained.
 - `unexpected_disconnect_count`, `duplicate_delivery_count`, `out_of_order_delivery_count`, and `incorrect_delivery_count`: correctness indicators.
 
@@ -180,14 +184,76 @@ stress-test/results/latest_matrix_summary.csv
 
 The first laggy row is the first observed failure point. The previous healthy row is a practical lower-bound estimate, not a universal capacity number. Repeat runs and use finer levels around the transition before publishing a limit.
 
+## Saturation scan
+
+A single matrix reports *whether* the server degraded at each load, but it does
+not isolate the saturation point. `saturation_test.py` ramps the **offered QPS**
+through a strictly increasing ladder and stops at the first level that crosses
+a saturation signal:
+
+- sustained or average server CPU at or above `--cpu-threshold` (default 90%)
+- p99 latency at or above `--p99-threshold` ms (default 1000)
+- message loss above `--loss-threshold` % (default 1)
+- connection failure above `--conn-failure-threshold` % (default 1)
+- unexpected disconnects
+
+Each level runs `stress_test.py` as a subprocess with the same measurement
+semantics, so the saturation limit is measured with the identical
+reservoir-sampled percentiles and delivery accounting.
+
+Load shaping has two strategies:
+
+- `--strategy rate` (default): keep `--users` fixed and ramp the per-user
+  message rate so `offered QPS = users * rate`. Isolates pure request-handling
+  capacity without adding connection pressure.
+- `--strategy users`: keep `--message-rate` fixed and ramp `users = qps / rate`.
+  Also grows connection count, fan-out, and memory pressure.
+
+```sh
+python3 stress-test/saturation_test.py \
+  --host 127.0.0.1 \
+  --port 8888 \
+  --mode room \
+  --strategy rate \
+  --users 200 \
+  --qps-levels 200,400,800,1600,3200,6400 \
+  --duration-per-level 45 \
+  --rooms 10 \
+  --server-pid "$SERVER_PID"
+```
+
+Pass `--auto-discover-server` to locate `chat_server` by process name instead
+of `--server-pid` (requires `psutil` on the same OS instance as the server).
+Use `--continue-on-error` to run every level even after saturation.
+
+The scan writes one row per level to
+`latest_saturation_summary.csv` / `latest_saturation_report.json`:
+
+```text
+stress-test/results/latest_saturation_report.json
+stress-test/results/latest_saturation_summary.csv
+```
+
+The report includes the first saturated level (the saturation point), the last
+healthy level (the practical ceiling), and per-level QPS / TPS, p50/p95/p99/p999
+latency, average and peak server CPU, peak RSS, and loss / failure rates. QPS is
+the offered request rate; TPS is the delivered (fan-out) rate, so in room mode
+TPS = QPS * average room membership.
+
+Start exploratory with `--duration-per-level 20` and a coarse ladder, then
+tighten the ladder around the transition and repeat the boundary levels at
+least three times.
+
 ## Recommended test plan
 
 1. Run `connect_only` to find the connection/login ceiling without message traffic.
 2. Run a low-rate room test, such as `--message-rate 0.1`.
 3. Run a high-rate room test, increasing rate while keeping the same room layout.
 4. Run `mixed` to approximate a more realistic blend of private, room, and idle users.
-5. Find the first concurrency level where p95 latency exceeds 1,000 ms or message loss exceeds 1%; also reject levels with connection failures, disconnects, ordering errors, or sustained CPU saturation.
-6. Repeat the boundary levels at least three times and compare medians.
+5. Run a saturation scan (`saturation_test.py`) to locate the QPS ceiling and
+   the p99 / p999 inflection point, not just pass/fail at each level.
+6. Find the first concurrency level where p95 latency exceeds 1,000 ms or message loss exceeds 1%; also reject levels with connection failures, disconnects, ordering errors, or sustained CPU saturation.
+7. Repeat the boundary levels at least three times and compare medians.
 
 For each phase, use a dedicated database and record the server build, machine size, worker-thread count, room count, message rate, and whether client and server shared a host.
 

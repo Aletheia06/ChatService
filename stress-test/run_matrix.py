@@ -114,6 +114,8 @@ def matrix_row(summary: dict[str, Any]) -> dict[str, Any]:
         "p50_latency_ms",
         "p95_latency_ms",
         "p99_latency_ms",
+        "p999_latency_ms",
+        "p9999_latency_ms",
         "max_latency_ms",
         "sent_throughput_messages_per_second",
         "received_throughput_deliveries_per_second",
