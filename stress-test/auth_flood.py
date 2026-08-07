@@ -103,6 +103,15 @@ def build_parser() -> argparse.ArgumentParser:
             "timeouts are non-fatal, the flood keeps sending"
         ),
     )
+    parser.add_argument(
+        "--fire-and-forget",
+        action="store_true",
+        help=(
+            "do not wait for a response before sending the next request; "
+            "a background task drains responses. Saturates the server with "
+            "offered load and is what actually pins every worker thread."
+        ),
+    )
     parser.add_argument("--password", default="flood-wrong-password-123")
     parser.add_argument("--display-name", default="flood")
     parser.add_argument(
@@ -155,6 +164,91 @@ def percentile(values: list[float], percentile: float) -> float:
     return ordered[index]
 
 
+async def run_request_response(
+    args: argparse.Namespace,
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    payload: bytes,
+    stats: Stats,
+    shutdown: asyncio.Event,
+    deadline: float,
+) -> None:
+    while not (shutdown.is_set() or time.monotonic() >= deadline):
+        try:
+            writer.write(payload)
+            await writer.drain()
+        except (ConnectionError, OSError):
+            stats.write_errors += 1
+            return
+        stats.requests_sent += 1
+        sent_at = time.monotonic()
+        try:
+            line = await asyncio.wait_for(
+                reader.readline(), timeout=args.response_timeout
+            )
+        except asyncio.TimeoutError:
+            stats.timeouts += 1
+            continue  # server is slow; keep the pressure on
+        except (ConnectionError, OSError):
+            stats.read_errors += 1
+            return
+        if not line:
+            stats.read_errors += 1
+            return
+        stats.responses_received += 1
+        stats.latencies_ms.append((time.monotonic() - sent_at) * 1000.0)
+        if args.request_interval > 0:
+            await asyncio.sleep(args.request_interval)
+
+
+async def run_fire_and_forget(
+    args: argparse.Namespace,
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    payload: bytes,
+    stats: Stats,
+    shutdown: asyncio.Event,
+    deadline: float,
+) -> None:
+    drain_timeout = 0.2  # seconds; how long to wait for the send buffer to drain
+
+    async def drain_responses() -> None:
+        while True:
+            try:
+                line = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            except (ConnectionError, OSError):
+                stats.read_errors += 1
+                return
+            if not line:
+                stats.read_errors += 1
+                return
+            stats.responses_received += 1
+
+    drain_task = asyncio.create_task(drain_responses())
+    try:
+        while not (shutdown.is_set() or time.monotonic() >= deadline):
+            writer.write(payload)
+            try:
+                await asyncio.wait_for(writer.drain(), timeout=drain_timeout)
+            except asyncio.TimeoutError:
+                # Send buffer full: the server is saturated and reading slowly.
+                # Keep the deadline in mind, wait briefly, and retry.
+                await asyncio.sleep(0.05)
+                continue
+            except (ConnectionError, OSError):
+                stats.write_errors += 1
+                return
+            stats.requests_sent += 1
+    finally:
+        drain_task.cancel()
+        try:
+            await drain_task
+        except asyncio.CancelledError:
+            pass
+
+
 async def flood_worker(
     args: argparse.Namespace,
     payload: bytes,
@@ -173,38 +267,25 @@ async def flood_worker(
 
     deadline = time.monotonic() + args.duration
     try:
-        while not (shutdown.is_set() or time.monotonic() >= deadline):
-            try:
-                writer.write(payload)
-                await writer.drain()
-            except (ConnectionError, OSError):
-                stats.write_errors += 1
-                break
-            stats.requests_sent += 1
-            sent_at = time.monotonic()
-            try:
-                line = await asyncio.wait_for(
-                    reader.readline(), timeout=args.response_timeout
-                )
-            except asyncio.TimeoutError:
-                stats.timeouts += 1
-                continue  # server is slow; keep the pressure on
-            except (ConnectionError, OSError):
-                stats.read_errors += 1
-                break
-            if not line:
-                stats.read_errors += 1
-                break
-            stats.responses_received += 1
-            stats.latencies_ms.append((time.monotonic() - sent_at) * 1000.0)
-            if args.request_interval > 0:
-                await asyncio.sleep(args.request_interval)
+        if args.fire_and_forget:
+            await run_fire_and_forget(
+                args, reader, writer, payload, stats, shutdown, deadline
+            )
+        else:
+            await run_request_response(
+                args, reader, writer, payload, stats, shutdown, deadline
+            )
     finally:
         writer.close()
-        try:
-            await writer.wait_closed()
-        except (ConnectionError, OSError):
-            pass
+        if not args.fire_and_forget:
+            # Graceful close; safe here because the request-response loop keeps
+            # the send buffer small. Fire-and-forget skips this: millions of
+            # bytes may be queued and a graceful close would block until the
+            # saturated server drains it all.
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
 
 
 async def run_flood(args: argparse.Namespace) -> Stats:
@@ -219,6 +300,7 @@ async def run_flood(args: argparse.Namespace) -> Stats:
                     "port": args.port,
                     "connections": args.connections,
                     "duration": args.duration,
+                    "fire_and_forget": args.fire_and_forget,
                     "username": args.username,
                 }
             ),

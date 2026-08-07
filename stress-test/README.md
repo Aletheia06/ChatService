@@ -269,6 +269,11 @@ python3 stress-test/auth_flood.py \
 - `--mode login`: wrong-password logins of `--username`.
 - `--connections N`: concurrent sockets; each loops firing auth requests.
 - `--duration SECONDS`: how long to keep flooding before closing all sockets.
+- `--fire-and-forget`: do not wait for each response before sending the next
+  (a background task drains responses). The default request-response loop
+  throttles itself to the server's response latency, which is often too weak
+  to pin every worker thread; use `--fire-and-forget` with a few hundred
+  connections for a genuinely saturating run.
 - Ctrl-C stops the flood; the server then keeps draining queued auth requests,
   so recovery can outlast the flood duration.
 
