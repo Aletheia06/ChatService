@@ -274,6 +274,13 @@ python3 stress-test/auth_flood.py \
   throttles itself to the server's response latency, which is often too weak
   to pin every worker thread; use `--fire-and-forget` with a few hundred
   connections for a genuinely saturating run.
+- `--ws`: speak WebSocket instead of raw TCP, connecting through the
+  ws-gateway bridge (which forwards register/login messages verbatim to the
+  chat server). This is the remote attack path: the DoS is exploitable from
+  any machine that can reach the gateway, without touching the TCP port.
+  Requires `--origin` (an exact `WS_ALLOWED_ORIGINS` value), plus `--tls` for
+  `wss://` and `--insecure` to skip certificate verification. Forces
+  `--fire-and-forget`.
 - Ctrl-C stops the flood; the server then keeps draining queued auth requests,
   so recovery can outlast the flood duration.
 
